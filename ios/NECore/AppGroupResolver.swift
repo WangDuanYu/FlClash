@@ -3,8 +3,8 @@ import Foundation
 /// Discovers the App Group at runtime from the install's own provisioning
 /// profile instead of hardcoding a SideKite-generated identifier: every
 /// install is signed with its own groups, so the identifier differs per
-/// device and certificate. The extension does not link the Shared module,
-/// so this mirrors AppGroupResolver in ios/Shared/; keep the two in sync.
+/// device and certificate. Keep in sync with the copy in the other target,
+/// which compiles it separately (there is no Shared target).
 enum AppGroupResolver {
   private static let cacheLock = NSLock()
   private static var cachedProfileGroups: [String]?
@@ -27,11 +27,8 @@ enum AppGroupResolver {
 
   /// The first App Group this process can reach: the group derived from
   /// the bundle ID, then the profile groups in order. Falls back to the
-  /// derived identifier when none resolves, so UserDefaults suites still
-  /// have a name to use.
-  static func resolveAppGroupIdentifier(
-    bundleIdentifier: String
-  ) -> String {
+  /// derived identifier when none resolves.
+  static func resolveAppGroupIdentifier(bundleIdentifier: String) -> String {
     cacheLock.lock()
     let cached = cachedResolvedIdentifiers[bundleIdentifier]
     cacheLock.unlock()
@@ -45,7 +42,7 @@ enum AppGroupResolver {
             forSecurityApplicationGroupIdentifier: identifier
           ) != nil
         }
-      ) ?? "group.\(bundleIdentifier)"
+      ) ?? "group.\(appBundleIdentifier(bundleIdentifier))"
     cacheLock.lock()
     cachedResolvedIdentifiers[bundleIdentifier] = resolved
     cacheLock.unlock()
@@ -54,11 +51,8 @@ enum AppGroupResolver {
 
   /// The container of the first resolvable App Group, or nil when none
   /// resolves and the caller should use its own container.
-  static func resolveAppGroupDirectory(
-    bundleIdentifier: String
-  ) -> URL? {
-    for identifier in candidateIdentifiers(bundleIdentifier: bundleIdentifier)
-    {
+  static func resolveAppGroupDirectory(bundleIdentifier: String) -> URL? {
+    for identifier in candidateIdentifiers(bundleIdentifier: bundleIdentifier) {
       if let url = FileManager.default.containerURL(
         forSecurityApplicationGroupIdentifier: identifier
       ) {
@@ -68,10 +62,28 @@ enum AppGroupResolver {
     return nil
   }
 
+  /// The containing app's bundle ID: an extension's ID is the app's ID
+  /// plus a suffix, and the shared group is derived from the app's ID.
+  static func appBundleIdentifier(_ bundleIdentifier: String) -> String {
+    for suffix in [".NECore", ".widget"]
+    where bundleIdentifier.hasSuffix(suffix) {
+      return String(bundleIdentifier.dropLast(suffix.count))
+    }
+    return bundleIdentifier
+  }
+
   private static func candidateIdentifiers(
     bundleIdentifier: String
   ) -> [String] {
-    ["group.\(bundleIdentifier)"] + profileAppGroups()
+    let app = appBundleIdentifier(bundleIdentifier)
+    var candidates = ["group.\(app)"]
+    if app != bundleIdentifier {
+      candidates.append("group.\(bundleIdentifier)")
+    }
+    for group in profileAppGroups() where !candidates.contains(group) {
+      candidates.append(group)
+    }
+    return candidates
   }
 
   private static func readProfileAppGroups() -> [String] {

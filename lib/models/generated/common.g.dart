@@ -26,15 +26,11 @@ _Metadata _$MetadataFromJson(Map<String, dynamic> json) => _Metadata(
   uid: (json['uid'] as num?)?.toInt() ?? 0,
   network: json['network'] as String? ?? '',
   sourceIP: json['sourceIP'] as String? ?? '',
-  sourcePort: json['sourcePort'] == null
-      ? ''
-      : _portStringFromJson(json['sourcePort']),
+  sourcePort: json['sourcePort'] as String? ?? '',
   destinationIP: json['destinationIP'] as String? ?? '',
-  destinationPort: json['destinationPort'] == null
-      ? ''
-      : _portStringFromJson(json['destinationPort']),
+  destinationPort: json['destinationPort'] as String? ?? '',
   host: json['host'] as String? ?? '',
-  dnsMode: _dnsModeFromJson(json['dnsMode']),
+  dnsMode: $enumDecodeNullable(_$DnsModeEnumMap, json['dnsMode']),
   process: json['process'] as String? ?? '',
   processPath: json['processPath'] as String? ?? '',
   remoteDestination: json['remoteDestination'] as String? ?? '',
@@ -166,14 +162,12 @@ const _$ConnectionEndReasonEnumMap = {
 };
 
 _TrackerInfo _$TrackerInfoFromJson(Map<String, dynamic> json) => _TrackerInfo(
-  id: json['id'] as String,
+  id: (json['id'] as num).toInt(),
   upload: (json['upload'] as num?)?.toInt() ?? 0,
   download: (json['download'] as num?)?.toInt() ?? 0,
   start: DateTime.parse(json['start'] as String),
   metadata: Metadata.fromJson(json['metadata'] as Map<String, dynamic>),
-  chains:
-      (json['chains'] as List<dynamic>?)?.map((e) => e as String).toList() ??
-      const [],
+  chains: (json['chains'] as List<dynamic>).map((e) => e as String).toList(),
   rule: json['rule'] as String,
   rulePayload: json['rulePayload'] as String,
   downloadSpeed: (json['downloadSpeed'] as num?)?.toInt(),
@@ -335,6 +329,7 @@ const _$GroupTypeEnumMap = {
   GroupType.Fallback: 'fallback',
   GroupType.LoadBalance: 'load-balance',
   GroupType.Relay: 'relay',
+  GroupType.Smart: 'smart',
 };
 
 _HotKeyAction _$HotKeyActionFromJson(Map<String, dynamic> json) =>

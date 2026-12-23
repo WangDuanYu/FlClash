@@ -1,8 +1,13 @@
+import 'dart:async';
+
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/form/form.dart';
 import 'package:fl_clash/l10n/l10n.dart';
+import 'package:fl_clash/manager/app_lock_manager.dart';
 import 'package:fl_clash/models/models.dart';
+import 'package:fl_clash/plugins/ios_service.dart';
+import 'package:fl_clash/providers/mitm.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/views/config/network.dart';
 import 'package:fl_clash/views/config/on_demand.dart';
@@ -50,6 +55,33 @@ class DelayTestTimeoutItem extends ConsumerWidget {
   }
 }
 
+class FindProcessItem extends ConsumerWidget {
+  const FindProcessItem({super.key});
+
+  @override
+  Widget build(BuildContext context, ref) {
+    final forced = ref.watch(
+      appSettingProvider.select((state) => state.trafficStatistics),
+    );
+    return ConfigToggleItem(
+      title: (l) => l.alwaysFindProcess,
+      enabled: !forced,
+      selector: patchClashConfigProvider.select(
+        (state) => forced || state.findProcessMode == FindProcessMode.always,
+      ),
+      onChanged: (ref, value) => ref
+          .read(patchClashConfigProvider.notifier)
+          .update(
+            (state) => state.copyWith(
+              findProcessMode: value
+                  ? FindProcessMode.always
+                  : FindProcessMode.strict,
+            ),
+          ),
+    );
+  }
+}
+
 class PortItem extends ConsumerWidget {
   const PortItem({super.key});
 
@@ -85,20 +117,29 @@ class HostsItem extends ConsumerWidget {
     final hosts = ref.watch(
       patchClashConfigProvider.select((state) => state.hosts),
     );
+    final taken =
+        ref.watch(mitmTakeoverProvider).value?.hosts ??
+        const <String, String>{};
     return ListItem.open(
-      title: Text(appLocalizations.hosts),
+      title: const Text('Hosts'),
       subtitle: Text(
         hosts.isEmpty
             ? appLocalizations.none
             : appLocalizations.itemsCount(hosts.length),
       ),
       widget: MapEditView(
-        title: appLocalizations.hosts,
+        title: 'Hosts',
         entries: hosts,
         keyMaxLength: TextInputLimits.domain,
         valueMaxLength: TextInputLimits.hostValue,
         titleBuilder: (item) => Text(item.key),
-        subtitleBuilder: (item) => Text(item.value),
+        subtitleBuilder: (item) => Text(
+          [
+            item.value,
+            if (taken[item.key] case final module?)
+              appLocalizations.mitmChangeReplacedBy(module),
+          ].join('\n'),
+        ),
       ),
       onChanged: (value) {
         if (value is! Map<String, String>) {
@@ -145,6 +186,7 @@ class AuthenticationAccountItem extends ConsumerWidget {
     return ConfigTextItem(
       title: (l) => l.account,
       maxLength: TextInputLimits.userName,
+      keyboardType: TextInputType.url,
       selector: networkSettingProvider.select(
         (state) => state.authentication.username,
       ),
@@ -166,6 +208,7 @@ class AuthenticationPasswordItem extends ConsumerWidget {
     return ConfigTextItem(
       title: (l) => l.password,
       maxLength: TextInputLimits.password,
+      keyboardType: TextInputType.url,
       selector: networkSettingProvider.select(
         (state) => state.authentication.password,
       ),
@@ -185,6 +228,7 @@ class ExternalControllerSecretItem extends ConsumerWidget {
     return ConfigTextItem(
       title: (l) => l.externalControllerSecret,
       maxLength: TextInputLimits.password,
+      keyboardType: TextInputType.url,
       selector: patchClashConfigProvider.select((state) => state.secret),
       normalize: (value) => value.trim(),
       onChanged: (ref, value) => ref
@@ -222,23 +266,115 @@ ConfigToggleItem _appSettingToggle({
   );
 }
 
+class TunnelDisconnectNotificationItem extends ConsumerWidget {
+  const TunnelDisconnectNotificationItem({super.key});
+
+  Future<void> _enable(BuildContext context, WidgetRef ref) async {
+    final granted = await iosServiceChannel.requestNotificationPermission();
+    if (!context.mounted) {
+      return;
+    }
+    if (!granted) {
+      final appLocalizations = context.appLocalizations;
+      final needGo = await dialogs.showMessage(
+        message: TextSpan(
+          text: appLocalizations.notificationPermissionDenied,
+        ),
+        confirmText: appLocalizations.go,
+      );
+      if (needGo == true) {
+        unawaited(iosServiceChannel.openAppSettings());
+      }
+      return;
+    }
+    ref
+        .read(appSettingProvider.notifier)
+        .update(
+          (state) => state.copyWith(iosTunnelDisconnectNotification: true),
+        );
+  }
+
+  @override
+  Widget build(BuildContext context, ref) {
+    return ConfigToggleItem(
+      title: (l) => l.tunnelDisconnectNotification,
+      selector: appSettingProvider.select(
+        (state) => state.iosTunnelDisconnectNotification,
+      ),
+      onChanged: (ref, value) {
+        if (value) {
+          unawaited(_enable(context, ref));
+        } else {
+          ref
+              .read(appSettingProvider.notifier)
+              .update(
+                (state) =>
+                    state.copyWith(iosTunnelDisconnectNotification: false),
+              );
+        }
+      },
+    );
+  }
+}
+
+/// The Face ID lock switch: flipping it either way first asks the
+/// system to authenticate, and only a success changes the setting.
+class FaceIdLockItem extends ConsumerWidget {
+  const FaceIdLockItem({super.key});
+
+  Future<void> _toggle(WidgetRef ref, bool value) async {
+    final appLocalizations = currentAppLocalizations;
+    AppLockManager.beginToggleAuthentication();
+    final ok = await iosServiceChannel.authenticate(
+      value
+          ? appLocalizations.faceIdEnableReason
+          : appLocalizations.faceIdDisableReason,
+    );
+    AppLockManager.endToggleAuthentication();
+    if (!ok) {
+      dialogs.showBanner(
+        appLocalizations.faceIdAuthFailed,
+        level: BannerLevel.warning,
+      );
+      return;
+    }
+    Haptics.toggle();
+    ref
+        .read(appSettingProvider.notifier)
+        .update((state) => state.copyWith(faceIdLock: value));
+  }
+
+  @override
+  Widget build(BuildContext context, ref) {
+    final appLocalizations = context.appLocalizations;
+    final enabled = ref.watch(
+      appSettingProvider.select((state) => state.faceIdLock),
+    );
+    return ListItem.toggle(
+      title: Text(appLocalizations.faceIdLock),
+      value: enabled,
+      onChanged: (value) => unawaited(_toggle(ref, value)),
+    );
+  }
+}
+
 class GeneralView extends ConsumerWidget {
   const GeneralView({super.key});
 
   List<Widget> _startupItems(AppLocalizations appLocalizations) {
     return [
-      if (system.isDesktop) ...[
+      if (system.isDesktop || system.isAndroid)
         _appSettingToggle(
           title: (l) => l.autoLaunch,
           select: (state) => state.autoLaunch,
           update: (state, value) => state.copyWith(autoLaunch: value),
         ),
+      if (system.isDesktop)
         _appSettingToggle(
           title: (l) => l.silentLaunch,
           select: (state) => state.silentLaunch,
           update: (state, value) => state.copyWith(silentLaunch: value),
         ),
-      ],
       _appSettingToggle(
         title: (l) => l.autoRun,
         select: (state) => state.autoRun,
@@ -248,13 +384,12 @@ class GeneralView extends ConsumerWidget {
         title: Text(appLocalizations.onDemand),
         widget: const OnDemandView(),
       ),
-      if (system.isDesktop) ...[
+      if (!system.isIOS)
         _appSettingToggle(
           title: (l) => l.minimizeOnExit,
           select: (state) => state.minimizeOnExit,
           update: (state, value) => state.copyWith(minimizeOnExit: value),
         ),
-      ],
       if (system.isAndroid) ...[
         _appSettingToggle(
           title: (l) => l.exclude,
@@ -271,7 +406,10 @@ class GeneralView extends ConsumerWidget {
     ];
   }
 
-  List<Widget> _inboundItems({required bool authentication}) {
+  List<Widget> _inboundItems({
+    required bool authentication,
+    required bool externalController,
+  }) {
     return [
       const PortItem(),
       _clashToggle(
@@ -279,7 +417,27 @@ class GeneralView extends ConsumerWidget {
         select: (state) => state.allowLan,
         update: (state, value) => state.copyWith(allowLan: value),
       ),
-      const ExternalControllerSecretItem(),
+      _clashToggle(
+        title: (l) => l.externalController,
+        select: (state) =>
+            state.externalController == ExternalControllerStatus.open,
+        update: (state, value) => state
+            .copyWith(
+              externalController: value
+                  ? ExternalControllerStatus.open
+                  : ExternalControllerStatus.close,
+            )
+            .ensureControllerSecret(),
+      ),
+      if (externalController) ...[
+        const ExternalControllerSecretItem(),
+        _clashToggle(
+          title: (l) => l.externalControllerCors,
+          select: (state) => state.externalControllerCors,
+          update: (state, value) =>
+              state.copyWith(externalControllerCors: value),
+        ),
+      ],
       const AuthenticationItem(),
       if (authentication) ...const [
         AuthenticationAccountItem(),
@@ -291,15 +449,12 @@ class GeneralView extends ConsumerWidget {
   List<Widget> _connectionItems() {
     return [
       const DelayTestTimeoutItem(),
-      _clashToggle(
-        title: (l) => l.alwaysFindProcess,
-        select: (state) => state.findProcessMode == FindProcessMode.always,
-        update: (state, value) => state.copyWith(
-          findProcessMode: value
-              ? FindProcessMode.always
-              : FindProcessMode.strict,
-        ),
+      _appSettingToggle(
+        title: (l) => l.trafficUsage,
+        select: (state) => state.trafficStatistics,
+        update: (state, value) => state.copyWith(trafficStatistics: value),
       ),
+      if (!system.isIOS) const FindProcessItem(),
       _appSettingToggle(
         title: (l) => l.autoCloseConnections,
         select: (state) => state.closeConnections,
@@ -347,11 +502,6 @@ class GeneralView extends ConsumerWidget {
         select: (state) => state.openLogs,
         update: (state, value) => state.copyWith(openLogs: value),
       ),
-      _appSettingToggle(
-        title: (l) => l.showEnvBanner,
-        select: (state) => state.showEnvBanner,
-        update: (state, value) => state.copyWith(showEnvBanner: value),
-      ),
     ];
   }
 
@@ -361,19 +511,49 @@ class GeneralView extends ConsumerWidget {
     final authentication = ref.watch(
       networkSettingProvider.select((state) => state.authentication.enable),
     );
+    final externalController = ref.watch(
+      patchClashConfigProvider.select(
+        (state) => state.externalController == ExternalControllerStatus.open,
+      ),
+    );
     return BaseScaffold(
       title: appLocalizations.general,
-      body: ListView(
-        padding: context.listInsets.page().copyWith(
-          top: context.sectionsTopPadding,
-          bottom: 16 + context.bottomInset,
-        ),
+      body: SectionsView(
         children: [
           generateSection(
             title: appLocalizations.startupAndBackground,
             items: _startupItems(appLocalizations),
             footer: appLocalizations.autoRunDesc,
           ),
+          if (system.isIOS) ...[
+            generateSection(
+              title: appLocalizations.security,
+              items: const [FaceIdLockItem()],
+              footer: appLocalizations.faceIdLockDesc,
+            ),
+            generateSection(
+              title: appLocalizations.interaction,
+              items: [
+                ConfigToggleItem(
+                  title: (l) => l.hapticFeedback,
+                  selector: appSettingProvider.select(
+                    (state) => state.hapticFeedback,
+                  ),
+                  onChanged: (ref, value) {
+                    // Mirror synchronously so the switch row's own
+                    // feedback already follows the new value.
+                    Haptics.enabled = value;
+                    ref
+                        .read(appSettingProvider.notifier)
+                        .update(
+                          (state) => state.copyWith(hapticFeedback: value),
+                        );
+                  },
+                ),
+              ],
+              footer: appLocalizations.hapticFeedbackDesc,
+            ),
+          ],
           generateSection(
             title: appLocalizations.requests,
             items: _requestItems(),
@@ -381,17 +561,25 @@ class GeneralView extends ConsumerWidget {
           ),
           generateSection(
             title: appLocalizations.inbound,
-            items: _inboundItems(authentication: authentication),
-            footer: appLocalizations.externalControllerDesc,
-          ),
-          generateSection(
-            title: appLocalizations.outbound,
-            items: outboundItems(
-              isDesktop: system.isDesktop,
-              isLinux: system.isLinux,
-              isIOS: system.isIOS,
+            items: _inboundItems(
+              authentication: authentication,
+              externalController: externalController,
             ),
+            footer: [
+              appLocalizations.externalControllerDesc,
+              if (externalController)
+                appLocalizations.externalControllerCorsDesc,
+            ].join('\n'),
           ),
+          if (system.isDesktop || system.isIOS || system.isLinux)
+            generateSection(
+              title: appLocalizations.outbound,
+              items: outboundItems(
+                isDesktop: system.isDesktop,
+                isLinux: system.isLinux,
+                isIOS: system.isIOS,
+              ),
+            ),
           generateSection(
             title: appLocalizations.connection,
             items: _connectionItems(),
@@ -401,6 +589,12 @@ class GeneralView extends ConsumerWidget {
             spec: _generalOverrideSpec,
             items: _coreItems(),
           ),
+          if (system.isIOS)
+            generateSection(
+              title: appLocalizations.notifications,
+              items: const [TunnelDisconnectNotificationItem()],
+              footer: appLocalizations.tunnelDisconnectNotificationDesc,
+            ),
           generateSection(
             title: appLocalizations.logsAndDiagnostics,
             items: _logItems(),

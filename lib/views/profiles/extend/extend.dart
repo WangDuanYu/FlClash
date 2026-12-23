@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:collection/collection.dart';
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
 import 'package:fl_clash/widgets/widgets.dart';
@@ -80,21 +81,7 @@ class _ExtendViewState extends ConsumerState<ExtendView> {
       }
       _applied = inputs;
       _unappliedOnOpen = false;
-      final restartable =
-          system.isIOS &&
-          ref.read(isStartProvider) &&
-          ref.read(runningVpnOptionsProvider)?.enable == true;
-      if (restartable) {
-        dialogs.showBanner(
-          appLocalizations.profileAppliedRestartTip,
-          level: BannerLevel.warning,
-          onTap: () {
-            unawaited(_setupAction.restartVpn());
-          },
-        );
-      } else {
-        dialogs.showBanner(appLocalizations.applied, level: BannerLevel.success);
-      }
+      dialogs.showBanner(appLocalizations.applied, level: BannerLevel.success);
     } finally {
       if (mounted) {
         setState(() {
@@ -117,6 +104,11 @@ class _ExtendViewState extends ConsumerState<ExtendView> {
         inputs != null &&
         (_unappliedOnOpen ||
             !const DeepCollectionEquality().equals(_applied, inputs));
+    // Applying pushes to the Core, which on iOS only runs inside the
+    // tunnel; the edits are already saved and apply when it starts.
+    final tunnelOff =
+        system.isIOS &&
+        ref.watch(coreStatusProvider) != CoreStatus.connected;
     return ProfileIdProvider(
       profileId: widget.profileId,
       child: Scaffold(
@@ -125,7 +117,7 @@ class _ExtendViewState extends ConsumerState<ExtendView> {
         actions: [
           if (hasChanges || _applying)
             FilledButton(
-              onPressed: _applying || inputs == null
+              onPressed: _applying || inputs == null || tunnelOff
                   ? null
                   : () => _handleApplyNow(inputs),
               child: Text(appLocalizations.applyNow),
@@ -137,11 +129,17 @@ class _ExtendViewState extends ConsumerState<ExtendView> {
             behavior: const ShowBarScrollBehavior(),
             child: CustomScrollView(
               slivers: [
-                SliverToBoxAdapter(
-                  child: SizedBox(height: context.sectionsTopPadding),
+                if (tunnelOff && hasChanges)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                      child: Text(appLocalizations.tunnelOffApplyTip),
+                    ),
+                  ),
+                const SliverSections(
+                  padded: false,
+                  slivers: [ScriptContent(), AddedRulesContent()],
                 ),
-                const ScriptContent(),
-                const AddedRulesContent(),
                 SliverToBoxAdapter(
                   child: SizedBox(height: context.bottomInset),
                 ),

@@ -1,2 +1,2 @@
 #import "GeneratedPluginRegistrant.h"
-#import "IOSCoreBridge.h"
+#import "../NECore/Concord.h"

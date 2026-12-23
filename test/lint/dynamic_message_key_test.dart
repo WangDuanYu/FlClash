@@ -98,7 +98,7 @@ void main() {
   });
 
   test('every supported locale has a translated display name', () async {
-    for (final locale in AppLocalizations.delegate.supportedLocales) {
+    for (final locale in AppLocalizations.supportedLocales) {
       loadAppLocalizations(locale);
       expect(
         locale.label,

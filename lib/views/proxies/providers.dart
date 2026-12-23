@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:fl_clash/core/core.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,7 +10,6 @@ import 'package:fl_clash/models/profile.dart';
 import 'package:fl_clash/pages/editor.dart';
 import 'package:fl_clash/providers/action.dart';
 import 'package:fl_clash/providers/app.dart';
-import 'package:fl_clash/providers/core.dart';
 import 'package:fl_clash/state.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
@@ -56,7 +56,6 @@ class _ExternalProvidersSliverState
         setState(() => _isUpdating = false);
       }
     }
-    proxiesAction.updateGroupsDebounce();
     dialogs.showFailures(messages);
   }
 
@@ -153,17 +152,14 @@ class _ProviderItemState extends ConsumerState<ProviderItem> {
       () => proxiesAction.updateProvider(provider, showLoading: true),
       silence: false,
     );
-    proxiesAction.updateGroupsDebounce();
   }
 
   Future<void> _handleSideLoadProvider() async {
-    final proxiesAction = ref.read(proxiesActionProvider.notifier);
     await globalState.safeRun<void>(() async {
       final platformFile = await picker.pickerFile();
       if (platformFile == null) return;
       await _sideLoadProvider(ref, provider, await platformFile.readBytes());
     });
-    proxiesAction.updateGroupsDebounce();
   }
 
   void _handleEditProvider(BuildContext context) {
@@ -180,7 +176,7 @@ class _ProviderItemState extends ConsumerState<ProviderItem> {
   void _handlePreviewProvider(BuildContext context) {
     final path = provider.path;
     if (path == null || path.isEmpty) return;
-    final core = ref.read(coreHandlerProvider);
+    final proxiesAction = ref.read(proxiesActionProvider.notifier);
     final isRuleSet = _file == _ProviderFile.ruleSet;
     unawaited(
       BaseNavigator.push<void>(
@@ -188,8 +184,9 @@ class _ProviderItemState extends ConsumerState<ProviderItem> {
         EditorPage(
           title: provider.name,
           load: isRuleSet
-              ? () async =>
-                    CodeForgeDocument.fromText(await core.dumpRuleSet(path))
+              ? () async => CodeForgeDocument.fromText(
+                  await proxiesAction.dumpProviderRules(path),
+                )
               : () => _openProviderText(path),
           schema: EditorSchema.provider,
         ),
@@ -435,41 +432,18 @@ class _EditProviderView extends ConsumerStatefulWidget {
 }
 
 class _EditProviderViewState extends ConsumerState<_EditProviderView> {
-  Future<void> _handleSave(BuildContext context, EditorContent content) async {
-    final proxiesAction = ref.read(proxiesActionProvider.notifier);
-    final saved = await globalState.safeRun<bool>(() async {
-      await _sideLoadProvider(ref, widget.provider, await content.readBytes());
-      return true;
-    }, silence: false);
-    if (saved != true) {
-      return;
-    }
-    proxiesAction.updateGroupsDebounce();
-    if (context.mounted) {
-      Navigator.of(context).pop();
-    }
-  }
-
-  Future<bool> _handlePop(BuildContext context, EditorContent content) async {
-    final res = await dialogs.showSaveChanges(title: widget.provider.name);
-    if (res == null) {
-      return false;
-    }
-    if (!res || !context.mounted) {
-      return true;
-    }
-    unawaited(_handleSave(context, content));
-    return false;
-  }
-
   @override
   Widget build(BuildContext context) {
     return EditorPage(
       title: widget.provider.name,
       load: () => _openProviderText(widget.path),
       schema: EditorSchema.provider,
-      onSave: (context, _, content) => _handleSave(context, content),
-      onPop: (context, _, content) => _handlePop(context, content),
+      confirmSave: () => dialogs.showSaveChanges(title: widget.provider.name),
+      onSave: (_, content) => globalState.safeRun(() async {
+        final bytes = await content.readBytes();
+        await _sideLoadProvider(ref, widget.provider, bytes);
+        return const EditorSaved();
+      }, silence: false),
     );
   }
 }

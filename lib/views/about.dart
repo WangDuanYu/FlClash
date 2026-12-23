@@ -5,6 +5,8 @@ import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
+import 'package:fl_clash/views/dashboard/widgets/live_status.dart';
+import 'package:fl_clash/views/dashboard/widgets/live_status_builtin.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -32,28 +34,22 @@ class AboutView extends ConsumerWidget {
   ];
 
   Future<void> _checkUpdate(BuildContext context, WidgetRef ref) async {
-    if (ref.read(loadingProvider(LoadingTag.checkUpdate))) return;
-    final commonAction = ref.read(commonActionProvider.notifier);
-    final channel = ref.read(appSettingProvider).updateChannel;
-    final result = await globalState.loadingRun(
-      () async => (release: await request.checkForUpdate(channel)),
-      title: context.appLocalizations.checkUpdate,
-      tag: LoadingTag.checkUpdate,
-    );
-    if (result == null) return;
-    unawaited(
-      commonAction.checkUpdateResultHandle(data: result.release, isUser: true),
-    );
+    final outcome = await ref
+        .read(updateActionProvider.notifier)
+        .checkUpdate(user: true);
+    if (outcome == UpdateCheckOutcome.downloading && context.mounted) {
+      showLiveStatus(context, watchUpdateStatuses);
+    }
   }
 
   Widget _buildLinkItem({
-    required Glyph glyph,
+    required Widget leading,
     required String title,
     required String url,
     required String label,
   }) {
     return ListItem(
-      leading: _GlyphBadge(glyph: glyph),
+      leading: leading,
       title: Text(title),
       subtitle: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
       trailing: const GlyphIcon(AppGlyphs.openExternal),
@@ -63,11 +59,91 @@ class AboutView extends ConsumerWidget {
     );
   }
 
+  Widget _buildMoreSection(
+    BuildContext context,
+    Widget Function(Glyph) buildLeading,
+  ) {
+    final appLocalizations = context.appLocalizations;
+    return generateSection(
+      title: appLocalizations.more,
+      items: [
+        _buildLinkItem(
+          leading: buildLeading(AppGlyphs.code),
+          title: appLocalizations.project,
+          url: 'https://github.com/$repository',
+          label: 'github.com/$repository',
+        ),
+        _buildLinkItem(
+          leading: buildLeading(AppGlyphs.cpu),
+          title: appLocalizations.core,
+          url: 'https://github.com/concord-net/concord',
+          label: 'github.com/concord-net/concord',
+        ),
+        _buildLinkItem(
+          leading: buildLeading(AppGlyphs.layers),
+          title: appLocalizations.ui,
+          url: 'https://github.com/chen08209/prism_ui',
+          label: 'github.com/chen08209/prism_ui',
+        ),
+        _buildLinkItem(
+          leading: buildLeading(AppGlyphs.devices),
+          title: 'iOS项目',
+          url: 'https://github.com/WWW-MuYu-Love/FlClash',
+          label: 'github.com/WWW-MuYu-Love/FlClash',
+        ),
+        _buildLinkItem(
+          leading: buildLeading(AppGlyphs.send),
+          title: 'Telegram',
+          url: 'https://t.me/FlClash',
+          label: 't.me/FlClash',
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final appLocalizations = context.appLocalizations;
-    final isLoading = ref.watch(loadingProvider(LoadingTag.checkUpdate));
-    final badgeRowHeight = _GlyphBadge.rowHeightOf(context);
+    final isLoading = ref.watch(
+      appUpdateStateProvider.select((state) => state is UpdateChecking),
+    );
+    final readyUpdate = ref.watch(
+      appUpdateStateProvider.select(
+        (state) => state is UpdateReady ? state : null,
+      ),
+    );
+    final filledPrefixIcons = ListLeadingStyle.maybeOf(context)?.toneOf != null;
+    final badgeRowHeight = filledPrefixIcons
+        ? null
+        : MeasureScope.of(
+            context,
+          ).listTwoLineRowHeight(ListTextScope.of(context));
+
+    Widget buildLeading(Glyph glyph) {
+      if (filledPrefixIcons) return GlyphIcon(glyph);
+      return Builder(
+        builder: (context) {
+          final colorScheme = context.colorScheme;
+          return DecoratedBox(
+            decoration: ShapeDecoration(
+              color: context.raisedSurfaceLevel.colorOf(colorScheme),
+              shape: AppShape.md,
+            ),
+            child: SizedBox.square(
+              dimension: 40,
+              child: Center(
+                child: GlyphIcon(
+                  glyph,
+                  size: 20,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    }
+
     return Scaffold(
       isLoading: isLoading,
       title: appLocalizations.about,
@@ -78,7 +154,6 @@ class AboutView extends ConsumerWidget {
         ),
         children: [
           _AboutHero(
-            isCheckingUpdate: isLoading,
             onCheckUpdate: () {
               _checkUpdate(context, ref);
             },
@@ -97,7 +172,7 @@ class AboutView extends ConsumerWidget {
             title: appLocalizations.update,
             items: [
               ConfigToggleItem(
-                leading: const _GlyphBadge(glyph: AppGlyphs.autoCheckUpdate),
+                leading: buildLeading(AppGlyphs.autoCheckUpdate),
                 minHeight: badgeRowHeight,
                 title: (l) => l.autoCheckUpdate,
                 selector: appSettingProvider.select(
@@ -108,7 +183,7 @@ class AboutView extends ConsumerWidget {
                     .update((state) => state.copyWith(autoCheckUpdate: value)),
               ),
               ConfigOptionsItem<UpdateChannel>(
-                leading: const _GlyphBadge(glyph: AppGlyphs.updateChannel),
+                leading: buildLeading(AppGlyphs.updateChannel),
                 minHeight: badgeRowHeight,
                 title: (l) => l.updateChannel,
                 options: UpdateChannel.values,
@@ -120,37 +195,42 @@ class AboutView extends ConsumerWidget {
                     .read(appSettingProvider.notifier)
                     .update((state) => state.copyWith(updateChannel: value)),
               ),
+              // A downloaded iOS package stays shareable until discarded.
+              if (system.isIOS && readyUpdate != null)
+                ListItem(
+                  leading: buildLeading(AppGlyphs.send),
+                  title: Text(appLocalizations.shareUpdatePackage),
+                  subtitle: Text(
+                    updateReleaseLabel(
+                      channel:
+                          iosReleaseVersionOfTag(
+                                readyUpdate.tag,
+                                preview: true,
+                              ) !=
+                              null
+                          ? UpdateChannel.pre
+                          : UpdateChannel.stable,
+                      version:
+                          iosReleaseVersionOfTag(
+                            readyUpdate.tag,
+                            preview: true,
+                          ) ??
+                          iosReleaseVersionOfTag(
+                            readyUpdate.tag,
+                            preview: false,
+                          ) ??
+                          readyUpdate.tag,
+                    ),
+                  ),
+                  onTap: () {
+                    unawaited(
+                      ref.read(updateActionProvider.notifier).install(),
+                    );
+                  },
+                ),
             ],
           ),
-          generateSection(
-            title: appLocalizations.more,
-            items: [
-              _buildLinkItem(
-                glyph: AppGlyphs.code,
-                title: appLocalizations.project,
-                url: 'https://github.com/chen08209/FlClash',
-                label: 'github.com/chen08209/FlClash',
-              ),
-              _buildLinkItem(
-                glyph: AppGlyphs.cpu,
-                title: appLocalizations.core,
-                url: 'https://github.com/chen08209/Clash.Meta/tree/FlClash',
-                label: 'github.com/chen08209/Clash.Meta',
-              ),
-              _buildLinkItem(
-                glyph: AppGlyphs.devices,
-                title: 'iOS项目',
-                url: 'https://github.com/$repository',
-                label: 'github.com/$repository',
-              ),
-              _buildLinkItem(
-                glyph: AppGlyphs.send,
-                title: 'Telegram',
-                url: 'https://t.me/FlClash',
-                label: 't.me/FlClash',
-              ),
-            ],
-          ),
+          _buildMoreSection(context, buildLeading),
           generateSection(
             title: appLocalizations.otherContributors,
             items: [
@@ -185,12 +265,10 @@ class AboutView extends ConsumerWidget {
 }
 
 class _AboutHero extends StatelessWidget {
-  final bool isCheckingUpdate;
   final VoidCallback onCheckUpdate;
   final VoidCallback onEnterDeveloperMode;
 
   const _AboutHero({
-    required this.isCheckingUpdate,
     required this.onCheckUpdate,
     required this.onEnterDeveloperMode,
   });
@@ -262,7 +340,7 @@ class _AboutHero extends StatelessWidget {
             size: TonalButtonSize.bar,
             glyph: AppGlyphs.sync,
             label: appLocalizations.checkUpdate,
-            onPressed: isCheckingUpdate ? null : onCheckUpdate,
+            onPressed: onCheckUpdate,
           ),
         ],
       ),
@@ -292,38 +370,6 @@ class _Pill extends StatelessWidget {
           style: AppTextStyle.caption1
               .of(context, emphasized: true)
               .copyWith(color: foregroundColor),
-        ),
-      ),
-    );
-  }
-}
-
-class _GlyphBadge extends StatelessWidget {
-  final Glyph glyph;
-
-  const _GlyphBadge({required this.glyph});
-
-  /// A row with a subtitle stands this tall around the badge, so a row
-  /// without one takes the height too to keep the same margins.
-  static double rowHeightOf(BuildContext context) =>
-      MeasureScope.of(context).listTwoLineRowHeight(ListTextScope.of(context));
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = context.colorScheme;
-    return DecoratedBox(
-      decoration: ShapeDecoration(
-        color: context.raisedSurfaceLevel.colorOf(colorScheme),
-        shape: AppShape.md,
-      ),
-      child: SizedBox.square(
-        dimension: 40,
-        child: Center(
-          child: GlyphIcon(
-            glyph,
-            size: 20,
-            color: colorScheme.onSurfaceVariant,
-          ),
         ),
       ),
     );

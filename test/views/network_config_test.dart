@@ -49,40 +49,6 @@ final _toggleCases = <_ToggleCase>[
     'vpn system proxy',
     const VpnSystemProxyItem(),
     (c) => c.read(vpnSettingProvider).systemProxy,
-    initial: false,
-  ),
-  _ToggleCase(
-    'include all networks',
-    const IncludeAllNetworksItem(),
-    (c) => c.read(vpnSettingProvider).includeAllNetworks,
-  ),
-  _ToggleCase(
-    'exclude local networks',
-    const ExcludeLocalNetworksItem(),
-    (c) => c.read(vpnSettingProvider).excludeLocalNetworks,
-    initial: true,
-  ),
-  _ToggleCase(
-    'exclude APNs',
-    const ExcludeAPNsItem(),
-    (c) => c.read(vpnSettingProvider).excludeAPNs,
-    initial: true,
-  ),
-  _ToggleCase(
-    'exclude cellular services',
-    const ExcludeCellularServicesItem(),
-    (c) => c.read(vpnSettingProvider).excludeCellularServices,
-    initial: true,
-  ),
-  _ToggleCase(
-    'enforce routes',
-    const EnforceRoutesItem(),
-    (c) => c.read(vpnSettingProvider).enforceRoutes,
-  ),
-  _ToggleCase(
-    'exclude device communication',
-    const ExcludeDeviceCommunicationItem(),
-    (c) => c.read(vpnSettingProvider).excludeDeviceCommunication,
     initial: true,
   ),
   _ToggleCase(
@@ -102,27 +68,6 @@ final _toggleCases = <_ToggleCase>[
     const BypassPrivateRouteItem(),
     (c) => c.read(networkSettingProvider).bypassPrivateRoute,
     initial: true,
-  ),
-  _ToggleCase(
-    'disable icmp forwarding',
-    const DisableIcmpForwardingItem(),
-    (c) => c.read(patchClashConfigProvider).tun.disableIcmpForwarding,
-  ),
-  _ToggleCase(
-    'endpoint independent nat',
-    const EndpointIndependentNatItem(),
-    (c) => c.read(patchClashConfigProvider).tun.endpointIndependentNat,
-  ),
-  _ToggleCase(
-    'recv msgx',
-    const RecvMsgXItem(),
-    (c) => c.read(patchClashConfigProvider).tun.recvMsgX,
-    initial: true,
-  ),
-  _ToggleCase(
-    'send msgx',
-    const SendMsgXItem(),
-    (c) => c.read(patchClashConfigProvider).tun.sendMsgX,
   ),
 ];
 
@@ -158,6 +103,58 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('the saved TUN switch stays on after a failure', (tester) async {
+    container
+        .read(patchClashConfigProvider.notifier)
+        .update((state) => state.copyWith.tun(enable: true));
+    await pumpItem(tester, const TUNItem());
+    container.read(tunAuthorizationStateProvider.notifier).value =
+        const TunDisabled();
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+  });
+
+  testWidgets('VPN addresses validate and preserve the disabled IPv6 address', (
+    tester,
+  ) async {
+    await pumpItem(tester, const VpnSections());
+    final l = currentAppLocalizations;
+    expect(find.textContaining(l.vpnAddressHint), findsOneWidget);
+    final v4 = find.text(l.vpnAddress('IPv4'));
+    final v6 = find.text(l.vpnAddress('IPv6'));
+    Future<void> submit(String value) async {
+      await tester.enterText(find.byType(TextField), value);
+      await tester.tap(find.text(l.submit));
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(v6, warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(find.byType(InputDialog), findsNothing);
+    await tester.tap(v4);
+    await tester.pumpAndSettle();
+    await submit('bad');
+    expect(find.text(l.invalidVpnAddress('IPv4')), findsOneWidget);
+    await submit('10.0.0.2/30');
+    expect(find.text(l.vpnAddressSpace4), findsOneWidget);
+    expect(container.read(vpnSettingProvider).inet4Address, '');
+    await submit('10.1.2.1/24');
+    expect(container.read(vpnSettingProvider).inet4Address, '10.1.2.1/24');
+    await tester.tap(find.text('IPv6'));
+    await tester.pumpAndSettle();
+    await tester.tap(v6);
+    await tester.pumpAndSettle();
+    await submit('fd12::1/64');
+    await tester.tap(find.text('IPv6'));
+    await tester.pumpAndSettle();
+    expect(container.read(vpnSettingProvider).inet6Address, 'fd12::1/64');
+    await tester.tap(v4);
+    await tester.pumpAndSettle();
+    await submit('');
+    expect(container.read(vpnSettingProvider).inet4Address, '');
+  });
+
   group('toggles write to their own setting', () {
     for (final testCase in _toggleCases) {
       testWidgets('${testCase.name} flips both ways', (tester) async {
@@ -177,19 +174,6 @@ void main() {
   });
 
   group('option pickers', () {
-    testWidgets('the stack picker writes the chosen tun stack', (tester) async {
-      await pumpItem(tester, const TunStackItem());
-      final initial = container.read(patchClashConfigProvider).tun.stack;
-      final target = TunStack.values.firstWhere((item) => item != initial);
-
-      await tester.tap(find.byType(ListRow).first);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text(target.name).last);
-      await tester.pumpAndSettle();
-
-      expect(container.read(patchClashConfigProvider).tun.stack, target);
-    });
-
     testWidgets('the interface name mode picker writes the chosen mode', (
       tester,
     ) async {
@@ -239,6 +223,19 @@ void main() {
     expect(container.read(networkSettingProvider).bypassDomain, ['localhost']);
   });
 
+  testWidgets('the keyboard neither corrects nor learns the interface name', (
+    tester,
+  ) async {
+    await pumpItem(tester, const InterfaceNameItem());
+
+    await tester.tap(find.text(currentAppLocalizations.interfaceName));
+    await tester.pumpAndSettle();
+
+    final input = tester.widget<EditableText>(find.byType(EditableText));
+    expect(input.autocorrect, isFalse);
+    expect(input.enableIMEPersonalizedLearning, isFalse);
+  });
+
   group('network options items', () {
     List<Type> types({
       required bool isDesktop,
@@ -266,101 +263,14 @@ void main() {
         isNot(contains(InterfaceNameItem)),
       );
     });
-
-    test('the stack row stays in the options only on desktop', () {
-      expect(types(isDesktop: true), contains(TunStackItem));
-      expect(types(isDesktop: false), isNot(contains(TunStackItem)));
-    });
-  });
-
-  group('vpn section items', () {
-    test('the VPN section lists only the base rows', () {
-      final types = vpnSectionItems(
-        isIOS: false,
-      ).map((item) => item.runtimeType).toList();
-      expect(types, contains(VpnSystemProxyItem));
-      expect(types, contains(BypassDomainItem));
-      expect(types, contains(AllowBypassItem));
-      expect(types, contains(Ipv6Item));
-      expect(types, contains(DNSHijackingItem));
-      expect(types, isNot(contains(IncludeAllNetworksItem)));
-      expect(types, isNot(contains(ExcludeLocalNetworksItem)));
-      expect(types, isNot(contains(ExcludeAPNsItem)));
-      expect(types, isNot(contains(ExcludeCellularServicesItem)));
-      expect(types, isNot(contains(EnforceRoutesItem)));
-      expect(types, isNot(contains(ExcludeDeviceCommunicationItem)));
-    });
-
-    test('iOS hides the allow-bypass row the extension never reads', () {
-      final types = vpnSectionItems(
-        isIOS: true,
-      ).map((item) => item.runtimeType).toList();
-      expect(types, contains(VpnSystemProxyItem));
-      expect(types, contains(BypassDomainItem));
-      expect(types, isNot(contains(AllowBypassItem)));
-      expect(types, contains(Ipv6Item));
-      expect(types, contains(DNSHijackingItem));
-    });
-
-    test('the iOS tunnel section lists the six tunnel options', () {
-      final types = iosTunnelSectionItems()
-          .map((item) => item.runtimeType)
-          .toList();
-      expect(types, contains(IncludeAllNetworksItem));
-      expect(types, contains(ExcludeLocalNetworksItem));
-      expect(types, contains(ExcludeAPNsItem));
-      expect(types, contains(ExcludeCellularServicesItem));
-      expect(types, contains(EnforceRoutesItem));
-      expect(types, contains(ExcludeDeviceCommunicationItem));
-    });
-
-    testWidgets('the tunnel section renders only on iOS', (tester) async {
-      final l = currentAppLocalizations;
-
-      await pumpItem(tester, const IncludeAllNetworksSection(isIOS: true));
-      expect(find.text(l.includeAllNetworks), findsNWidgets(2));
-      expect(find.text(l.excludeLocalNetworks), findsOneWidget);
-      expect(find.text(l.excludeAPNs), findsOneWidget);
-      expect(find.text(l.excludeCellularServices), findsOneWidget);
-      expect(find.text(l.enforceRoutes), findsOneWidget);
-      expect(find.text(l.excludeDeviceCommunication), findsOneWidget);
-
-      await pumpItem(tester, const IncludeAllNetworksSection(isIOS: false));
-      expect(find.text(l.includeAllNetworks), findsNothing);
-      expect(find.text(l.excludeLocalNetworks), findsNothing);
-      expect(find.text(l.excludeAPNs), findsNothing);
-      expect(find.text(l.excludeCellularServices), findsNothing);
-      expect(find.text(l.enforceRoutes), findsNothing);
-      expect(find.text(l.excludeDeviceCommunication), findsNothing);
-    });
-
-    testWidgets('the VPN sections no longer carry the tunnel section', (
-      tester,
-    ) async {
-      final l = currentAppLocalizations;
-
-      await pumpItem(tester, const VpnSections(isIOS: true));
-      expect(find.text(l.includeAllNetworks), findsNothing);
-      expect(find.text(l.dnsHijacking), findsOneWidget);
-    });
   });
 
   group('tun settings', () {
-    List<Widget> items({bool isMipsStack = true}) =>
-        tunItems(isMipsStack: isMipsStack);
-
     test('Android sets the routes its VPN service starts with', () {
-      final types = items().map((item) => item.runtimeType);
-      expect(types, contains(TunStackItem));
-      expect(types, contains(DisableIcmpForwardingItem));
-      expect(types, contains(EndpointIndependentNatItem));
-      expect(types, contains(RecvMsgXItem));
-      expect(types, contains(SendMsgXItem));
+      final types = tunItems().map((item) => item.runtimeType);
       expect(types, contains(BypassPrivateRouteItem));
       expect(types, contains(RouteAddressItem));
-      expect(types, contains(DnsHijackItem));
-      expect(items(), hasLength(12));
-      expect(items(isMipsStack: false), hasLength(11));
+      expect(tunItems(), hasLength(5));
     });
 
     Widget desktopSection({bool isWindows = false}) =>
@@ -425,7 +335,7 @@ void main() {
     testWidgets('a number shows the core default and resets to it', (
       tester,
     ) async {
-      await pumpItem(tester, items()[1]);
+      await pumpItem(tester, tunItems().first);
       final l = currentAppLocalizations;
       expect(find.text('9000'), findsOneWidget);
 
@@ -443,47 +353,44 @@ void main() {
       expect(container.read(patchClashConfigProvider).tun.mtu, 9000);
     });
 
-    testWidgets('the UDP timeout shows the core default and resets to it', (
+    testWidgets('only what Concord runs is offered before the Core reports, '
+        'and a Core without the TUN congestion controls hides them', (
       tester,
     ) async {
-      await pumpItem(tester, items()[7]);
-      final l = currentAppLocalizations;
-      expect(find.text(l.secondsCount(defaultTunUdpTimeout)), findsOneWidget);
+      Future<void> openCongestion() async {
+        await pumpItem(tester, tunItems()[1]);
+        await tester.tap(
+          find.text(currentAppLocalizations.congestionController),
+        );
+        await tester.pumpAndSettle();
+      }
 
-      await tester.tap(find.text(l.udpTimeout));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), '60');
-      await tester.tap(find.text(l.submit));
-      await tester.pumpAndSettle();
-      expect(container.read(patchClashConfigProvider).tun.udpTimeout, 60);
+      await openCongestion();
+      expect(find.text('bbr'), findsOneWidget);
+      expect(find.text('bbr3'), findsNothing);
 
-      await tester.tap(find.text(l.udpTimeout));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text(l.reset));
-      await tester.pumpAndSettle();
-      expect(
-        container.read(patchClashConfigProvider).tun.udpTimeout,
-        defaultTunUdpTimeout,
+      container
+          .read(coreCapabilitiesStateProvider.notifier)
+          .value = const CoreCapabilities(
+        implementation: 'concord',
+        version: '0.1.0',
+        proxyTypes: {'ss'},
+        transports: {'ws'},
+        ruleTypes: {'MATCH'},
       );
+      await tester.tapAt(Offset.zero);
+      await tester.pumpAndSettle();
+      await openCongestion();
+
+      expect(find.text('reno'), findsOneWidget);
+      expect(find.text('bbr'), findsNothing);
+      expect(find.text('bbr3'), findsNothing);
     });
 
-    test('keep-alive rows show on desktop and iOS, never on Android', () {
-      expect(
-        outboundItems(isDesktop: false, isLinux: false, isIOS: false),
-        isEmpty,
-      );
-      expect(
-        outboundItems(isDesktop: true, isLinux: false, isIOS: false),
-        hasLength(3),
-      );
-      expect(
-        outboundItems(isDesktop: true, isLinux: true, isIOS: false),
-        hasLength(4),
-      );
-      expect(
-        outboundItems(isDesktop: false, isLinux: false, isIOS: true),
-        hasLength(3),
-      );
+    test('keep-alive rows stay off Android and the mark is Linux only', () {
+      expect(outboundItems(isDesktop: false, isLinux: false), isEmpty);
+      expect(outboundItems(isDesktop: true, isLinux: false), hasLength(3));
+      expect(outboundItems(isDesktop: true, isLinux: true), hasLength(4));
     });
   });
 }

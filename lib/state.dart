@@ -1,6 +1,8 @@
 import 'dart:async';
 
-import 'package:fl_clash/core/method.dart';
+import 'package:collection/collection.dart';
+import 'package:fl_clash/core/api/errors.dart';
+import 'package:fl_clash/core/error_message.dart';
 import 'package:fl_clash/providers/app.dart';
 import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/ui/ui.dart';
@@ -12,6 +14,49 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'common/common.dart';
 import 'enum/enum.dart';
 import 'models/models.dart';
+
+typedef AppliedInputs = (SetupState, ConfigInputs, CoreOptions);
+
+sealed class AppliedConfig {
+  const AppliedConfig();
+}
+
+final class AppliedUnknown extends AppliedConfig {
+  const AppliedUnknown();
+}
+
+/// The Core refused the config, or runs the empty one a failed build left.
+final class AppliedFallback extends AppliedConfig {
+  const AppliedFallback();
+}
+
+typedef ApplyKey = ({
+  String? digest,
+  Recipe recipe,
+  TailscaleInbound tailscaleInbound,
+  Map<String, Object?> host,
+  CoreOptions options,
+});
+
+/// The digest covers the config text only, so the rest of the key must match too.
+bool canSkipApply(AppliedConfig applied, ApplyKey next) => switch (applied) {
+  AppliedRunning(key: final last) =>
+    next.digest != null &&
+        next.digest == last.digest &&
+        next.recipe == last.recipe &&
+        next.tailscaleInbound == last.tailscaleInbound &&
+        const DeepCollectionEquality().equals(next.host, last.host) &&
+        next.options == last.options,
+  _ => false,
+};
+
+final class AppliedRunning extends AppliedConfig {
+  const AppliedRunning(this.key, this.built, [this.via]);
+
+  final ApplyKey key;
+  final String? via;
+  final ({ConfigCounts counts, AppliedInputs inputs}) built;
+}
 
 class GlobalState {
   static GlobalState? _instance;
@@ -30,8 +75,7 @@ class GlobalState {
     return isDebug || appEnv == 'dev';
   }
 
-  String? lastConfigMd5;
-  ConfigCounts? lastConfigCounts;
+  AppliedConfig appliedConfig = const AppliedUnknown();
   bool isAttach = false;
 
   GlobalState._internal();
@@ -39,6 +83,20 @@ class GlobalState {
   factory GlobalState() {
     _instance ??= GlobalState._internal();
     return _instance!;
+  }
+
+  /// Counts from the iOS in-app Core, for the config card while the
+  /// tunnel Core has applied nothing this session.
+  ConfigCounts? appCoreCounts;
+
+  ConfigCounts? get lastConfigCounts => switch (appliedConfig) {
+    AppliedRunning(:final built) => built.counts,
+    AppliedFallback() => noConfigCounts,
+    AppliedUnknown() => appCoreCounts,
+  };
+
+  void addLog(Log log) {
+    container.read(logsProvider.notifier).add(log);
   }
 
   String get ua => container
@@ -72,7 +130,6 @@ class GlobalState {
   Future<void> batchRun<T>(
     List<T> items,
     Future<void> Function(T item) task, {
-    required String Function(T item) label,
     required int concurrency,
     required LoadingTag? tag,
   }) async {
@@ -84,15 +141,17 @@ class GlobalState {
           pool.run(() async {
             try {
               await task(item);
-            } catch (e, s) {
+            } catch (e) {
+              final label = '#${index + 1}';
+              final message = userFacingErrorMessage(
+                e,
+                currentAppLocalizations,
+              );
               commonPrint.log(
-                '${label(item)} ===> ${compactError(e)}, $s',
+                '$label ===> $message',
                 logLevel: LogLevel.warning,
               );
-              failures[index] = UpdatingMessage(
-                label: label(item),
-                message: userFacingErrorMessage(e, currentAppLocalizations),
-              );
+              failures[index] = UpdatingMessage(label: label, message: message);
             }
           }),
       ]),
@@ -112,29 +171,31 @@ class GlobalState {
       onStart?.call();
       return await futureFunction();
     } catch (e, s) {
+      if (e is CoreNotRunningException) {
+        // The tunnel is off, so the iOS extension Core is not running:
+        // a quiet state the formal release does not banner about.
+        commonPrint.log(
+          title == null ? '$e' : '$title ===> $e',
+          logLevel: LogLevel.debug,
+        );
+        return null;
+      }
       commonPrint.log(
         title == null
             ? '${compactError(e)}, $s'
             : '$title ===> ${compactError(e)}, $s',
         logLevel: LogLevel.warning,
       );
-      // Tunnel off means the core is not expected to answer; a
-      // "core not connected" banner then is noise, not a failure.
-      final tunnelUp =
-          container.read(runningVpnOptionsProvider)?.enable == true;
-      final isNoise = !tunnelUp && isUnansweredCoreError(e);
-      if (!isNoise) {
-        final message = userFacingErrorMessage(e, currentAppLocalizations);
-        if (silence) {
-          dialogs.showBanner(message, level: BannerLevel.error);
-        } else {
-          unawaited(
-            dialogs.showAlert(
-              title: title ?? currentAppLocalizations.tip,
-              message: TextSpan(text: message),
-            ),
-          );
-        }
+      final message = userFacingErrorMessage(e, currentAppLocalizations);
+      if (silence) {
+        dialogs.showBanner(message, level: BannerLevel.error);
+      } else {
+        unawaited(
+          dialogs.showAlert(
+            title: title ?? currentAppLocalizations.tip,
+            message: TextSpan(text: message),
+          ),
+        );
       }
       return null;
     } finally {

@@ -1,17 +1,16 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:fl_clash/common/boot_guard.dart';
 import 'package:fl_clash/common/boot_record.dart';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/common/launch.dart';
-import 'package:fl_clash/common/migration.dart';
 import 'package:fl_clash/common/tray.dart';
 import 'package:fl_clash/common/window.dart';
 import 'package:fl_clash/database/database.dart';
+import 'package:fl_clash/database/migration.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
-import 'package:fl_clash/plugins/service.dart';
+import 'package:fl_clash/plugins/app.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
 import 'package:fl_clash/views/disclaimer.dart';
@@ -107,6 +106,7 @@ class Bootstrap {
       config = config.copyWith(patchClashConfig: patchClashConfig);
       await preferences.saveConfig(config);
     }
+    final hostCredential = await preferences.getHostCredential();
     final appState = AppState(
       brightness: WidgetsBinding.instance.platformDispatcher.platformBrightness,
       version: version,
@@ -120,7 +120,11 @@ class Bootstrap {
     final appStateOverrides = buildAppStateOverrides(appState);
     final configOverrides = buildConfigOverrides(config);
     final container = ProviderContainer(
-      overrides: [...appStateOverrides, ...configOverrides],
+      overrides: [
+        ...appStateOverrides,
+        ...configOverrides,
+        hostCredentialProvider.overrideWithValue(hostCredential),
+      ],
     );
     globalState.container = container;
     container
@@ -155,13 +159,13 @@ class Bootstrap {
 
   Future<void> _initApp() async {
     unawaited(_container.read(systemActionProvider.notifier).updateTray());
-    unawaited(
-      _container.read(profilesActionProvider.notifier).autoUpdateProfiles(),
-    );
-    unawaited(
-      _container.read(commonActionProvider.notifier).settleUpdateDownloads(),
-    );
-    unawaited(_container.read(commonActionProvider.notifier).autoCheckUpdate());
+    // Settle first: on iOS it restores a downloaded update package, and
+    // the check that follows must not prompt over it.
+    unawaited(() async {
+      final update = _container.read(updateActionProvider.notifier);
+      await update.settle();
+      await update.checkUpdate();
+    }());
     unawaited(
       autoLaunch?.updateStatus(_container.read(appSettingProvider).autoLaunch),
     );
@@ -181,30 +185,21 @@ class Bootstrap {
         _container.read(patchClashConfigProvider).mixedPort,
       );
     }
+    logPort = globalState.addLog;
     await _container.read(coreActionProvider.notifier).startCore();
-    if (!_bootDecision.isDegraded) {
-      await _container.read(setupActionProvider.notifier).initStatus();
+    try {
+      if (!_bootDecision.isDegraded) {
+        await _container.read(setupActionProvider.notifier).initStatus();
+      }
+    } finally {
+      // The screens hold their loading state until this, failed start or not.
+      _container.read(initProvider.notifier).value = true;
     }
-    _container.read(initProvider.notifier).value = true;
-    _reconcileRunningFlag();
-    unawaited(_container.read(resourcesActionProvider.notifier).autoUpdate());
-    unawaited(_container.read(mitmModulesActionProvider.notifier).autoUpdate());
+    if (!_bootDecision.isDegraded) {
+      unawaited(_container.read(resourcesActionProvider.notifier).autoUpdate());
+    }
     await bootGuard.markRunning();
     unawaited(_container.read(locationPermissionsProvider.notifier).refresh());
-  }
-
-  /// A tunnel already up at cold start can leave the running flag unset
-  /// when initStatus read a stale tunnel state, and no later event
-  /// corrects it. Re-check once init is done. This only ever sets the
-  /// flag; a disconnected read never clears it.
-  void _reconcileRunningFlag() {
-    if (_container.read(tunnelStateProvider) != TunnelState.connected) {
-      return;
-    }
-    if (_container.read(runningVpnOptionsProvider) != null) {
-      return;
-    }
-    unawaited(_container.read(setupActionProvider.notifier).setRunning(true));
   }
 
   Future<void> _showCrashRecoveryTip() async {

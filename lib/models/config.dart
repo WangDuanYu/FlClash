@@ -1,6 +1,5 @@
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
@@ -12,26 +11,6 @@ part 'generated/config.freezed.dart';
 part 'generated/config.g.dart';
 
 const defaultBypassDomain = [
-  '127.0.0.0/8',
-  '10.0.0.0/8',
-  '172.16.0.0/12',
-  '192.168.0.0/16',
-  '169.254.0.0/16',
-  '100.64.0.0/10',
-  '224.0.0.0/4',
-  '255.255.255.255/32',
-  '::1/128',
-  'fc00::/7',
-  'fe80::/10',
-  'localhost',
-  '*.localhost',
-  '*.local',
-  '*.lan',
-  '*.home',
-];
-
-/// The previous default; a stored config holding it migrates on load.
-const legacyDefaultBypassDomain = [
   '*zhihu.com',
   '*zhimg.com',
   '*jd.com',
@@ -129,12 +108,26 @@ const defaultFilters = [
 
 const defaultAppSettingProps = AppSettingProps();
 const defaultVpnProps = VpnProps();
+const defaultTailscale = Tailscale();
 const defaultAuthenticationProps = AuthenticationProps();
 const defaultNetworkProps = NetworkProps();
 const defaultProxiesStyleProps = ProxiesStyleProps();
 const defaultWindowProps = WindowProps();
 const defaultAccessControlProps = AccessControlProps();
-const defaultThemeProps = ThemeProps(primaryColor: defaultPrimaryColor);
+const defaultThemeProps = ThemeProps(primaryColor: defaultThemeColor);
+
+final platformDefaultThemeProps = system.isIOS
+    ? defaultThemeProps.copyWith(
+        textScale: const TextScale(enable: true, scale: 0.8),
+      )
+    : defaultThemeProps;
+
+final platformDefaultProxiesStyleProps = system.isIOS
+    ? defaultProxiesStyleProps.copyWith(
+        iconStyle: ProxiesIconStyle.plain,
+        cardType: ProxyCardType.compact,
+      )
+    : defaultProxiesStyleProps;
 
 HotKeyAction _defaultHotKeyAction(HotAction action, PhysicalKeyboardKey key) {
   return HotKeyAction(
@@ -160,25 +153,46 @@ final List<HotKeyAction> defaultHotKeyActions = system.isWindows
 const List<DashboardWidget> defaultDashboardWidgets = [
   DashboardWidget.currentOutbound,
   DashboardWidget.networkSpeed,
-  DashboardWidget.vpnButton,
   DashboardWidget.outboundMode,
+  DashboardWidget.vpnButton,
+  DashboardWidget.networkTakeover,
+  DashboardWidget.intranetIp,
   DashboardWidget.serviceStatus,
-  DashboardWidget.connectionStats,
-  DashboardWidget.proxyGroups,
   DashboardWidget.profiles,
-  DashboardWidget.trafficStatistics,
+  DashboardWidget.proxyGroups,
+  DashboardWidget.connectionStats,
 ];
 
 /// A phone starts without the VPN switch and the diagnostic cards, which stay
-/// addable. The field default keeps the shared list because it must be const.
-final List<DashboardWidget> platformDefaultDashboardWidgets = system.isAndroid
-    ? const [
-        DashboardWidget.currentOutbound,
-        DashboardWidget.networkSpeed,
-        DashboardWidget.outboundMode,
-        DashboardWidget.profiles,
-        DashboardWidget.proxyGroups,
-      ]
+/// addable.
+const List<DashboardWidget> androidDefaultDashboardWidgets = [
+  DashboardWidget.currentOutbound,
+  DashboardWidget.networkSpeed,
+  DashboardWidget.outboundMode,
+  DashboardWidget.profiles,
+  DashboardWidget.proxyGroups,
+];
+
+/// iOS starts with every card it can show, in this order.
+const List<DashboardWidget> iosDefaultDashboardWidgets = [
+  DashboardWidget.currentOutbound,
+  DashboardWidget.vpnButton,
+  DashboardWidget.networkSpeed,
+  DashboardWidget.outboundMode,
+  DashboardWidget.serviceStatus,
+  DashboardWidget.profiles,
+  DashboardWidget.proxyGroups,
+  DashboardWidget.connectionStats,
+  DashboardWidget.usageToday,
+  DashboardWidget.memoryInfo,
+  DashboardWidget.intranetIp,
+];
+
+/// The field default keeps the shared list because it must be const.
+final List<DashboardWidget> platformDefaultDashboardWidgets = system.isIOS
+    ? iosDefaultDashboardWidgets
+    : system.isAndroid
+    ? androidDefaultDashboardWidgets
     : defaultDashboardWidgets;
 
 const _legacyDefaultDashboardWidgets = {
@@ -210,6 +224,34 @@ const _retiredDashboardWidgets = {
   'overrideNtpButton',
 };
 
+const List<DashboardWidget> dashboardSlotWidgets = [
+  DashboardWidget.intranetIp,
+  DashboardWidget.profiles,
+  DashboardWidget.serviceStatus,
+  DashboardWidget.memoryInfo,
+  DashboardWidget.usageToday,
+];
+
+const dashboardSlotCount = 4;
+
+const List<DashboardWidget> defaultDashboardSlots = [
+  DashboardWidget.intranetIp,
+  DashboardWidget.profiles,
+  DashboardWidget.serviceStatus,
+  DashboardWidget.memoryInfo,
+];
+
+/// The four column grid has no hole to leave, so [dashboardSlotWidgets] fill it.
+List<DashboardWidget> dashboardSlotsFromJson(List<dynamic>? dashboardSlots) {
+  final byName = DashboardWidget.values.asNameMap();
+  final slots = <DashboardWidget>{
+    for (final name in dashboardSlots ?? const [])
+      if (dashboardSlotWidgets.contains(byName[name])) byName[name]!,
+    ...dashboardSlotWidgets,
+  };
+  return slots.take(dashboardSlotCount).toList();
+}
+
 /// The current outbound card cannot be removed: a list without it predates it.
 List<DashboardWidget> dashboardWidgetsFromJson(
   List<dynamic>? dashboardWidgets,
@@ -219,6 +261,12 @@ List<DashboardWidget> dashboardWidgetsFromJson(
   }
   final byName = DashboardWidget.values.asNameMap();
   if (dashboardWidgets.contains(DashboardWidget.currentOutbound.name)) {
+    // An untouched phone default from before iOS enabled every card.
+    if (system.isIOS &&
+        dashboardWidgets.join(',') ==
+            androidDefaultDashboardWidgets.map((e) => e.name).join(',')) {
+      return iosDefaultDashboardWidgets;
+    }
     return dashboardWidgets
         .map((e) => _legacyDashboardWidgets[e] ?? byName[e])
         .nonNulls
@@ -241,6 +289,29 @@ List<DashboardWidget> dashboardWidgetsFromJson(
     return platformDefaultDashboardWidgets;
   }
   return {DashboardWidget.currentOutbound, ...kept}.toList();
+}
+
+/// iOS 更新渠道跟构建环境走：正式包（APP_ENV=stable）默认正式版，
+/// 预览包默认预览版；已存渠道始终优先。
+final UpdateChannel platformDefaultUpdateChannel =
+    system.isIOS &&
+        const String.fromEnvironment('APP_ENV', defaultValue: 'pre') !=
+            'stable'
+    ? UpdateChannel.pre
+    : UpdateChannel.stable;
+
+final platformDefaultServiceStatusStyle = system.isIOS
+    ? ServiceStatusStyle.cardThree
+    : ServiceStatusStyle.classic;
+
+ServiceStatusStyle serviceStatusStyleFromJson(String? style) {
+  return ServiceStatusStyle.values.asNameMap()[style] ??
+      platformDefaultServiceStatusStyle;
+}
+
+UpdateChannel updateChannelFromJson(String? channel) {
+  return UpdateChannel.values.asNameMap()[channel] ??
+      platformDefaultUpdateChannel;
 }
 
 Object? _readSidebarExpanded(Map<dynamic, dynamic> json, String key) {
@@ -288,8 +359,21 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default(defaultDashboardWidgets)
     @JsonKey(fromJson: dashboardWidgetsFromJson)
     List<DashboardWidget> dashboardWidgets,
+    @Default(defaultDashboardSlots)
+    @JsonKey(fromJson: dashboardSlotsFromJson)
+    List<DashboardWidget> dashboardSlots,
+    @Default(StatusCardStyle.formal) StatusCardStyle statusCardStyle,
+    @Default(true) bool statusCardExitAddress,
+    @Default(false) bool memoryTrend,
+    @Default(false) bool usageRing,
+    @Default(ServiceStatusStyle.classic)
+    @JsonKey(fromJson: serviceStatusStyleFromJson)
+    ServiceStatusStyle serviceStatusStyle,
     @Default(false) bool onlyStatisticsProxy,
+    @Default(true) bool trafficStatistics,
     @Default(true) bool showNotificationStopAction,
+    // iOS only: alert when the tunnel drops without the user stopping it.
+    @Default(false) bool iosTunnelDisconnectNotification,
     @Default(false) bool autoLaunch,
     @Default(false) bool silentLaunch,
     @Default(false) bool autoRun,
@@ -301,7 +385,9 @@ abstract class AppSettingProps with _$AppSettingProps {
     TabAnimation tabAnimation,
     @Default(true) bool floatingNavigationBar,
     @Default(true) bool autoCheckUpdate,
-    @Default(UpdateChannel.stable) UpdateChannel updateChannel,
+    @Default(UpdateChannel.stable)
+    @JsonKey(fromJson: updateChannelFromJson)
+    UpdateChannel updateChannel,
     @Default(true)
     @JsonKey(readValue: _readSidebarExpanded)
     bool sidebarExpanded,
@@ -311,7 +397,6 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default(false) bool developerMode,
     @Default(RestoreStrategy.compatible) RestoreStrategy restoreStrategy,
     @Default(true) bool showTrayTitle,
-    @Default(true) bool showEnvBanner,
     @Default(true) bool monochromeTrayIcon,
     @Default(true) bool checkCertificate,
     @Default(defaultUserAgents)
@@ -324,6 +409,10 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default([]) List<String> serviceOrder,
     @Default([]) List<String> disabledServices,
     @Default({}) Map<String, Map<String, double>> tableColumnWidths,
+    @Default(UsagePeriod.day) UsagePeriod usagePeriod,
+    @Default(RequestsViewProps()) RequestsViewProps requestsView,
+    @Default(false) bool faceIdLock,
+    @Default(true) bool hapticFeedback,
   }) = _AppSettingProps;
 
   factory AppSettingProps.fromJson(Map<String, Object?> json) =>
@@ -335,6 +424,61 @@ abstract class AppSettingProps with _$AppSettingProps {
     }
     return decodeSalvaging('app settings', json, AppSettingProps.fromJson);
   }
+}
+
+@freezed
+abstract class RequestsViewProps with _$RequestsViewProps {
+  const factory RequestsViewProps({
+    @Default(RequestsSegment.connections) RequestsSegment segment,
+    @Default({}) Map<RequestsSegment, RecordFilterProps> filters,
+  }) = _RequestsViewProps;
+
+  factory RequestsViewProps.fromJson(Map<String, Object?> json) =>
+      _$RequestsViewPropsFromJson(json);
+}
+
+extension RequestsViewPropsExt on RequestsViewProps {
+  RecordFilterProps filtersOf(RequestsSegment segment) =>
+      filters[segment] ?? const RecordFilterProps();
+}
+
+@freezed
+abstract class RecordFilterProps with _$RecordFilterProps {
+  const factory RecordFilterProps({
+    /// The name in the list's own status enum; null keeps all.
+    String? status,
+    @Default(ConnectionOrder.time) ConnectionOrder order,
+    @Default([]) List<ConditionProps> conditions,
+    @Default([]) List<FacetProps> facets,
+  }) = _RecordFilterProps;
+
+  factory RecordFilterProps.fromJson(Map<String, Object?> json) =>
+      _$RecordFilterPropsFromJson(json);
+}
+
+@freezed
+abstract class ConditionProps with _$ConditionProps {
+  const factory ConditionProps({
+    /// The name in the list's own field enum.
+    required String field,
+    required String value,
+    @Default(false) bool excludes,
+    @Default(ConditionMatch.contains) ConditionMatch match,
+  }) = _ConditionProps;
+
+  factory ConditionProps.fromJson(Map<String, Object?> json) =>
+      _$ConditionPropsFromJson(json);
+}
+
+@freezed
+abstract class FacetProps with _$FacetProps {
+  const factory FacetProps({
+    required RecordFacetKind kind,
+    required String value,
+  }) = _FacetProps;
+
+  factory FacetProps.fromJson(Map<String, Object?> json) =>
+      _$FacetPropsFromJson(json);
 }
 
 @freezed
@@ -394,20 +538,50 @@ extension WindowPropsExt on WindowProps {
   Size get size => savedSize ?? defaultWindowSize;
 }
 
+/// One iOS on-demand domain rule: the system evaluates connections to
+/// [domain] and starts the VPN for it, or never does. This decides
+/// whether the tunnel starts, not how traffic is routed once it is up.
+@freezed
+abstract class OnDemandDomainRule with _$OnDemandDomainRule {
+  const factory OnDemandDomainRule({
+    required String domain,
+    @JsonKey(unknownEnumValue: OnDemandDomainAction.neverConnect)
+    @Default(OnDemandDomainAction.connectIfNeeded)
+    OnDemandDomainAction action,
+  }) = _OnDemandDomainRule;
+
+  factory OnDemandDomainRule.fromJson(Map<String, Object?> json) =>
+      _$OnDemandDomainRuleFromJson(json);
+}
+
 @freezed
 abstract class VpnProps with _$VpnProps {
   const factory VpnProps({
     @Default(true) bool enable,
-    @Default(false) bool systemProxy,
+    @Default(true) bool systemProxy,
     @Default(false) bool ipv6,
     @Default(true) bool allowBypass,
     @Default(false) bool dnsHijacking,
-    @Default(false) bool includeAllNetworks,
-    @Default(true) bool excludeLocalNetworks,
-    @Default(true) bool excludeAPNs,
-    @Default(true) bool excludeCellularServices,
-    @Default(false) bool enforceRoutes,
-    @Default(true) bool excludeDeviceCommunication,
+    @Default('') String inet4Address,
+    @Default('') String inet6Address,
+    // iOS system tunnel options (NEVPNProtocol); unused elsewhere.
+    @Default(false) bool iosIncludeAllNetworks,
+    @Default(false) bool iosExcludeLocalNetworks,
+    @Default(false) bool iosExcludeCellularServices,
+    @Default(false) bool iosExcludeApns,
+    @Default(false) bool iosEnforceRoutes,
+    // iOS only: reflect 10.7.0.1 to this device for local installers.
+    @Default(false) bool iosLoopbackDevice,
+    // iOS on-demand interface and domain rules; unused elsewhere.
+    @JsonKey(unknownEnumValue: OnDemandInterfaceAction.off)
+    @Default(OnDemandInterfaceAction.off)
+    OnDemandInterfaceAction iosOnDemandWifiAction,
+    @JsonKey(unknownEnumValue: OnDemandInterfaceAction.off)
+    @Default(OnDemandInterfaceAction.off)
+    OnDemandInterfaceAction iosOnDemandCellularAction,
+    @Default([]) List<OnDemandDomainRule> iosOnDemandDomainRules,
+    // iOS only: NEDNSSettings.matchDomains; empty means every domain.
+    @Default([]) List<String> iosDnsMatchDomains,
     @Default(defaultAccessControlProps) AccessControlProps accessControlProps,
   }) = _VpnProps;
 
@@ -446,14 +620,8 @@ abstract class NetworkProps with _$NetworkProps {
     @Default(defaultAuthenticationProps) AuthenticationProps authentication,
   }) = _NetworkProps;
 
-  factory NetworkProps.fromJson(Map<String, Object?>? json) => json == null
-      ? const NetworkProps()
-      : _migrateBypassDomain(_$NetworkPropsFromJson(json));
-
-  static NetworkProps _migrateBypassDomain(NetworkProps props) =>
-      listEquals(props.bypassDomain, legacyDefaultBypassDomain)
-      ? props.copyWith(bypassDomain: defaultBypassDomain)
-      : props;
+  factory NetworkProps.fromJson(Map<String, Object?>? json) =>
+      json == null ? const NetworkProps() : _$NetworkPropsFromJson(json);
 }
 
 /// Reads the styles named `standard`, `icon` and `none` before they became
@@ -464,7 +632,7 @@ ProxiesIconStyle proxiesIconStyleSafeFromJson(Object? iconStyle) {
     'filled' || 'standard' => ProxiesIconStyle.filled,
     'plain' || 'icon' => ProxiesIconStyle.plain,
     'hidden' || 'none' => ProxiesIconStyle.hidden,
-    _ => ProxiesIconStyle.plain,
+    _ => ProxiesIconStyle.filled,
   };
 }
 
@@ -473,37 +641,8 @@ ProxyCardType proxyCardTypeSafeFromJson(Object? cardType) {
     'loose' || 'expand' => ProxyCardType.loose,
     'standard' || 'shrink' => ProxyCardType.standard,
     'compact' || 'min' => ProxyCardType.compact,
-    _ => ProxyCardType.compact,
+    _ => ProxyCardType.standard,
   };
-}
-
-const _proxiesStyleMigrationVersion = 1;
-
-/// Old defaults migrate to the new ones once, stamped by `styleVersion`.
-Map<String, Object?> _migrateProxiesStylePropsJson(Map<String, Object?> json) {
-  final migrated = Map<String, Object?>.of(json)..remove('groupStyle');
-  if (json['groupStyle'] == 'icons' && json['type'] != 'tab') {
-    migrated['type'] = 'icons';
-  }
-  final storedVersion = switch (json['styleVersion']) {
-    final int version => version,
-    _ => 0,
-  };
-  if (storedVersion >= _proxiesStyleMigrationVersion) {
-    return migrated;
-  }
-  migrated['styleVersion'] = _proxiesStyleMigrationVersion;
-  if (migrated['type'] == 'list') {
-    migrated['type'] = 'icons';
-  }
-  if (migrated['cardType'] == 'standard' || migrated['cardType'] == 'shrink') {
-    migrated['cardType'] = 'compact';
-  }
-  if (migrated['iconStyle'] == 'filled' ||
-      migrated['iconStyle'] == 'standard') {
-    migrated['iconStyle'] = 'plain';
-  }
-  return migrated;
 }
 
 @freezed
@@ -512,19 +651,18 @@ abstract class ProxiesStyleProps with _$ProxiesStyleProps {
     @Default(ProxiesType.icons) ProxiesType type,
     @Default(ProxiesSortType.none) ProxiesSortType sortType,
     @Default(ProxiesLayout.standard) ProxiesLayout layout,
-    @Default(ProxiesIconStyle.plain)
+    @Default(ProxiesIconStyle.filled)
     @JsonKey(fromJson: proxiesIconStyleSafeFromJson)
     ProxiesIconStyle iconStyle,
-    @Default(ProxyCardType.compact)
+    @Default(ProxyCardType.standard)
     @JsonKey(fromJson: proxyCardTypeSafeFromJson)
     ProxyCardType cardType,
     @Default(false) bool hideTimeoutProxies,
-    @Default(_proxiesStyleMigrationVersion) int styleVersion,
   }) = _ProxiesStyleProps;
 
   factory ProxiesStyleProps.fromJson(Map<String, Object?>? json) => json == null
-      ? defaultProxiesStyleProps
-      : _$ProxiesStylePropsFromJson(_migrateProxiesStylePropsJson(json));
+      ? platformDefaultProxiesStyleProps
+      : _$ProxiesStylePropsFromJson(json);
 }
 
 @freezed
@@ -570,6 +708,7 @@ abstract class ThemeProps with _$ThemeProps {
     ColorStyle colorStyle,
     @Default(false) bool pureBlack,
     @Default(false) bool sidebarBlur,
+    @Default(false) bool filledPrefixIcons,
     @Default(LiquidGlassMode.none)
     @JsonKey(readValue: _readLiquidGlass)
     LiquidGlassMode liquidGlass,
@@ -577,6 +716,10 @@ abstract class ThemeProps with _$ThemeProps {
     // `fontFamily` held the names of a removed enum, which old configs may
     // still carry.
     @JsonKey(name: 'systemFontFamily') String? fontFamily,
+    @Default(true) bool envWatermark,
+    @Default(true) bool envWatermarkFollowTheme,
+    int? envWatermarkColor,
+    @Default(false) bool appIconFollowAppearance,
   }) = _ThemeProps;
 
   factory ThemeProps.fromJson(Map<String, Object?> json) =>
@@ -584,11 +727,84 @@ abstract class ThemeProps with _$ThemeProps {
 
   factory ThemeProps.safeFromJson(Map<String, Object?>? json) {
     if (json == null) {
-      return defaultThemeProps;
+      return platformDefaultThemeProps;
     }
     return decodeSalvaging('theme settings', json, ThemeProps.fromJson);
   }
 }
+
+@freezed
+abstract class TailscaleInbound with _$TailscaleInbound {
+  const factory TailscaleInbound({
+    @Default([]) List<int> tcp,
+    @Default([]) List<int> udp,
+  }) = _TailscaleInbound;
+
+  factory TailscaleInbound.fromJson(Map<String, Object?> json) =>
+      _$TailscaleInboundFromJson(json);
+}
+
+@freezed
+abstract class Tailscale with _$Tailscale {
+  const factory Tailscale({
+    @Default(false) bool enable,
+    @Default('') String hostname,
+    @Default('') String authKey,
+    @Default('') String controlUrl,
+    @Default(false) bool ephemeral,
+    @Default(false) bool acceptRoutes,
+    @Default('') String exitNode,
+    @Default(false) bool exitNodeAllowLanAccess,
+    @Default(TailscaleInbound()) TailscaleInbound inbound,
+  }) = _Tailscale;
+
+  factory Tailscale.fromJson(Map<String, Object?> json) =>
+      _$TailscaleFromJson(json);
+}
+
+const tailscaleOutbound = 'TAILSCALE';
+
+List<String> meshOutboundsOf(bool tailscale) => [
+  if (tailscale) tailscaleOutbound,
+];
+
+extension TailscaleExt on Tailscale {
+  List<String> get outbounds => meshOutboundsOf(enable);
+
+  TailscaleInbound openInbound({required bool developerBuild}) =>
+      enable && !developerBuild ? inbound : const TailscaleInbound();
+
+  Future<Tailscale> withDefaultHostname(
+    Future<String> Function() defaultHostname,
+  ) async {
+    if (!enable || hostname.isNotEmpty) {
+      return this;
+    }
+    return copyWith(hostname: await defaultHostname());
+  }
+
+  Map<String, Object> coreJson() => {
+    'enable': true,
+    'accept-routes': acceptRoutes,
+    'ephemeral': ephemeral,
+    'exit-node-allow-lan-access': exitNodeAllowLanAccess,
+    if (hostname.isNotEmpty) 'hostname': hostname,
+    if (authKey.isNotEmpty) 'auth-key': authKey,
+    if (controlUrl.isNotEmpty) 'control-url': controlUrl,
+    if (exitNode.isNotEmpty) 'exit-node': exitNode,
+  };
+}
+
+String defaultTailscaleHostname(List<String> deviceNames) => deviceNames
+    .map(_dnsLabel)
+    .firstWhere((label) => label.contains(RegExp('[a-z]')), orElse: () => '');
+
+// `SanitizeLabel` of tailscale's util/dnsname/dnsname.go.
+String _dnsLabel(String name) => String.fromCharCodes(name.codeUnits.take(63))
+    .replaceAll(RegExp(r'^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$'), '')
+    .replaceAll(RegExp('[ .@_]'), '-')
+    .replaceAll(RegExp('[^a-zA-Z0-9-]'), '')
+    .toLowerCase();
 
 @freezed
 abstract class Config with _$Config {
@@ -609,9 +825,7 @@ abstract class Config with _$Config {
     WindowProps windowProps,
     @Default(defaultClashConfig) PatchClashConfig patchClashConfig,
     @Default([]) List<String> excludeSSIDs,
-    // Excluded SSIDs that switch the proxy mode to direct instead of
-    // suspending the tunnel; a subset of excludeSSIDs.
-    @Default([]) List<String> directSSIDs,
+    @Default(defaultTailscale) Tailscale tailscale,
   }) = _Config;
 
   factory Config.fromJson(Map<String, Object?> json) =>
@@ -619,21 +833,21 @@ abstract class Config with _$Config {
 
   factory Config.strictFromJson(Map<String, Object?> json) =>
       _withLegacyOverrideDns(
-        _$ConfigFromJson(
-          _withLegacyTestUrl(_withLegacyRouteMode(_withLegacyTunKeys(json))),
-        ),
+        _$ConfigFromJson(_withLegacyTestUrl(_withLegacyRouteMode(json))),
         json,
       );
 
   factory Config.realFromJson(Map<String, Object?>? json) {
     if (json == null) {
       return Config(
-        themeProps: defaultThemeProps,
+        themeProps: platformDefaultThemeProps,
         hotKeyActions: defaultHotKeyActions,
         appSettingProps: AppSettingProps(
           dashboardWidgets: platformDefaultDashboardWidgets,
+          serviceStatusStyle: platformDefaultServiceStatusStyle,
         ),
         networkProps: NetworkProps(bypassDomain: platformDefaultBypassDomain),
+        proxiesStyleProps: platformDefaultProxiesStyleProps,
       );
     }
     return Config.fromJson(json);
@@ -696,40 +910,5 @@ Map<String, Object?> _withLegacyRouteMode(Map<String, Object?> json) {
         ...Map<String, Object?>.from(clash),
         'tun': {...Map<String, Object?>.from(tun), 'route-address': <String>[]},
       },
-  };
-}
-
-/// The app TUN section used to save its keys camelCased; the Core spells
-/// them kebab-cased, and the model follows it now.
-const _legacyTunKeys = {
-  'disableIcmpForwarding': 'disable-icmp-forwarding',
-  'endpointIndependentNat': 'endpoint-independent-nat',
-  'recvMsgX': 'recvmsgx',
-  'sendMsgX': 'sendmsgx',
-  'udpTimeout': 'udp-timeout',
-  'dnsHijack': 'dns-hijack',
-};
-
-Map<String, Object?> _withLegacyTunKeys(Map<String, Object?> json) {
-  final clash = json['patchClashConfig'];
-  final tun = clash is Map ? clash['tun'] : null;
-  if (clash is! Map || tun is! Map) {
-    return json;
-  }
-  final renamed = <String, Object?>{};
-  for (final MapEntry(key: old, value: value) in _legacyTunKeys.entries) {
-    if (tun.containsKey(old) && !tun.containsKey(value)) {
-      renamed[value] = tun[old];
-    }
-  }
-  if (renamed.isEmpty) {
-    return json;
-  }
-  return {
-    ...json,
-    'patchClashConfig': {
-      ...Map<String, Object?>.from(clash),
-      'tun': {...Map<String, Object?>.from(tun), ...renamed},
-    },
   };
 }

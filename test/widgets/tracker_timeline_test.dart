@@ -29,7 +29,7 @@ TrackerInfo _tracker({
   DateTime? closedAt,
 }) {
   return TrackerInfo(
-    id: '1',
+    id: 1,
     start: _accepted,
     metadata: Metadata(
       network: 'tcp',
@@ -164,17 +164,15 @@ void main() {
     await unmount(tester);
   });
 
-  test('a connection with one chain entry has no node row', () async {
-    final l10n = await AppLocalizations.load(const Locale('en'));
+  test('a connection with one chain entry has no node row', () {
     final events = trackerTimelineEvents(
-      l10n,
+      lookupAppLocalizations(const Locale('en')),
       _tracker(),
       dnsQueries: const [],
       pickedBy: null,
       delay: null,
       ruleIndex: null,
       exchanges: const [],
-      decrypted: false,
     );
 
     expect(

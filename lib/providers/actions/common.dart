@@ -2,16 +2,57 @@ part of '../action.dart';
 
 @Riverpod(keepAlive: true)
 class CommonAction extends _$CommonAction {
-  bool _isUpdatingTraffic = false;
-  CancelToken? _updateCancelToken;
-  final _externalTrafficSampler = ExternalTrafficSampler();
+  CoreController get _core => ref.read(coreHandlerProvider);
+  StreamSubscription<TrafficSample>? _trafficSubscription;
+  var _trafficFeed = TrafficFeed.off;
+
+  // The in-app Core engine actually running; [appCoreRunningProvider]
+  // is the intent, which an excluded Wi-Fi suspends without clearing.
+  var _appCoreActual = false;
+  Future<void> _appCoreQueue = Future.value();
 
   @override
-  void build() {}
+  void build() {
+    ref.onDispose(() => _trafficSubscription?.cancel());
+    ref.listen(coreStatusProvider, (_, _) => _syncTrafficFeed());
+    // iOS linkage: a tunnel coming up (VPN switch, external switch, or
+    // on-demand, seen on return to foreground) brings the in-app Core
+    // up with it; the tunnel going down leaves the Core alone.
+    ref.listen(isStartProvider, (_, next) {
+      if (system.isIOS && next && !ref.read(appCoreRunningProvider)) {
+        _setAppCore(true);
+      }
+    });
+    // Like Android: joining an excluded Wi-Fi suspends the in-app
+    // Core, leaving it resumes; the intent stays either way.
+    ref.listen(suspendProvider, (_, _) {
+      if (system.isIOS) {
+        _syncAppCore();
+      }
+    });
+    ref.listen(
+      appSettingProvider.select((state) => state.onlyStatisticsProxy),
+      (_, _) => _syncTrafficFeed(),
+    );
+  }
 
   void toggleRunning() {
     final running = !ref.read(isStartProvider);
-    if (running && ref.read(coreStatusProvider) == CoreStatus.disconnected) {
+    if (running && system.isIOS && ref.read(currentProfileProvider) == null) {
+      dialogs.showBanner(
+        currentAppLocalizations.noProfileVpnTip,
+        level: BannerLevel.error,
+      );
+      return;
+    }
+    if (!ref.read(isDeveloperBuildProvider) && _core.androidService != null) {
+      final view = ref.read(androidServiceViewProvider);
+      if (running && (!view.known || view.animation == true)) return;
+      ref.read(androidServiceViewProvider.notifier).animate(running);
+    }
+    if (running &&
+        !system.isIOS &&
+        ref.read(coreStatusProvider) == CoreStatus.disconnected) {
       ref.read(setupActionProvider.notifier).resumeOnRestart();
       unawaited(
         globalState.safeRun(ref.read(coreActionProvider.notifier).restartCore),
@@ -28,6 +69,100 @@ class CommonAction extends _$CommonAction {
             ),
       ),
     );
+  }
+
+  /// iOS status-card play button: toggles the in-app Core. Turning it
+  /// on never starts the tunnel; turning it off takes the tunnel down
+  /// with it, as the Core is the master switch.
+  void toggleAppCore() {
+    final running = !ref.read(appCoreRunningProvider);
+    if (!running && ref.read(isStartProvider)) {
+      toggleRunning();
+    }
+    _setAppCore(running);
+  }
+
+  void _setAppCore(bool running) {
+    ref.read(appCoreRunningProvider.notifier).value = running;
+    _syncAppCore();
+  }
+
+  /// Drives the engine to the intent, held back while an excluded
+  /// Wi-Fi suspends it. Serialized so a fast join/leave cannot land
+  /// out of order; a failed start clears the intent, as before.
+  void _syncAppCore() {
+    final task = _appCoreQueue.then((_) async {
+      final target =
+          ref.read(appCoreRunningProvider) && !ref.read(suspendProvider);
+      if (target == _appCoreActual) {
+        return;
+      }
+      try {
+        await ref
+            .read(setupActionProvider.notifier)
+            .setAppCoreRunning(target);
+        _appCoreActual = target;
+        // The proxies page is resident on this Core with the tunnel
+        // off: re-list groups now that its config has applied.
+        ref.read(proxiesActionProvider.notifier).syncGroupsFeed();
+        unawaited(ref.read(proxiesActionProvider.notifier).reloadGroups());
+      } catch (_) {
+        if (target) {
+          ref.read(appCoreRunningProvider.notifier).value = false;
+        }
+        rethrow;
+      }
+    });
+    _appCoreQueue = task.then((_) {}, onError: (_) {});
+    unawaited(globalState.safeRun(() => task));
+  }
+
+  /// Restarts the in-app Core alone; the tunnel extension is not
+  /// touched, so a running tunnel keeps running throughout.
+  Future<void> restartAppCore() {
+    if (system.isIOS && ref.read(currentProfileProvider) == null) {
+      dialogs.showBanner(
+        currentAppLocalizations.noProfileRestartCoreTip,
+        level: BannerLevel.error,
+      );
+      return Future.value();
+    }
+    final task = _appCoreQueue.then((_) async {
+      if (_appCoreActual) {
+        await ref.read(setupActionProvider.notifier).setAppCoreRunning(false);
+        _appCoreActual = false;
+      }
+      ref.read(appCoreRunningProvider.notifier).value = true;
+      if (ref.read(suspendProvider)) {
+        return;
+      }
+      try {
+        await ref.read(setupActionProvider.notifier).setAppCoreRunning(true);
+        _appCoreActual = true;
+        ref.read(proxiesActionProvider.notifier).syncGroupsFeed();
+        unawaited(ref.read(proxiesActionProvider.notifier).reloadGroups());
+      } catch (_) {
+        ref.read(appCoreRunningProvider.notifier).value = false;
+        rethrow;
+      }
+    });
+    _appCoreQueue = task.then((_) {}, onError: (_) {});
+    return task;
+  }
+
+  /// Re-applies the current profile to the in-app Core after a
+  /// profile switch, serialized with its start/stop queue.
+  Future<void> reapplyAppCore() {
+    final task = _appCoreQueue.then((_) async {
+      if (!_appCoreActual) {
+        return;
+      }
+      await ref.read(setupActionProvider.notifier).setAppCoreRunning(true);
+      ref.read(proxiesActionProvider.notifier).syncGroupsFeed();
+      await ref.read(proxiesActionProvider.notifier).reloadGroups();
+    });
+    _appCoreQueue = task.then((_) {}, onError: (_) {});
+    return task;
   }
 
   void updateSpeedStatistics() {
@@ -54,337 +189,46 @@ class CommonAction extends _$CommonAction {
     });
   }
 
-  Future<void> updateTraffic() async {
-    if (_isUpdatingTraffic) {
+  /// The subscription ends with [TrafficFeed.off], so a feed nobody shows
+  /// costs the Core nothing.
+  void setTrafficFeed(TrafficFeed feed) {
+    if (_trafficFeed == feed) {
       return;
     }
-    _isUpdatingTraffic = true;
-    try {
-      // 9090 answers traffic first.
-      final external = await _readExternalTraffic();
-      if (external != null) {
-        final (instant, total) = external;
-        if (instant != null) {
-          ref.read(trafficsProvider.notifier).addTraffic(instant);
-        }
-        ref
-            .read(nodeSpeedsProvider.notifier)
-            .setSpeeds(_externalTrafficSampler.nodeSpeeds);
-        ref.read(totalTrafficProvider.notifier).value = total;
-        return;
-      }
-      // 9090 is gone, so there is no live traffic to read. The journal
-      // import below still runs: the extension wrote its journal to the
-      // shared directory.
-      unawaited(
-        ref.read(trafficStatisticsRecorderProvider.notifier).importJournal(),
-      );
-    } finally {
-      _isUpdatingTraffic = false;
-    }
+    _trafficFeed = feed;
+    _syncTrafficFeed();
   }
 
-  Future<(Traffic?, Traffic)?> _readExternalTraffic() async {
-    if (!externalControllerUp(
-      tunnelUp: ref.read(runningVpnOptionsProvider)?.enable == true,
-    )) {
-      return null;
+  void _syncTrafficFeed() {
+    unawaited(_trafficSubscription?.cancel());
+    _trafficSubscription = null;
+    if (_trafficFeed == TrafficFeed.off ||
+        ref.read(coreStatusProvider) != CoreStatus.connected) {
+      return;
     }
-    final snapshot = await ref
-        .read(externalControllerClientProvider)
-        .fetchConnections();
-    if (snapshot == null) {
-      return null;
-    }
-    final onlyStatisticsProxy = ref.read(
+    final onlyProxy = ref.read(
       appSettingProvider.select((state) => state.onlyStatisticsProxy),
     );
-    if (onlyStatisticsProxy) {
-      return _externalTrafficSampler.sampleProxyOnly(snapshot, DateTime.now());
-    }
-    final instant = _externalTrafficSampler.sample(snapshot, DateTime.now());
-    return (
-      instant,
-      Traffic(up: snapshot.uploadTotal, down: snapshot.downloadTotal),
-    );
-  }
-
-  Future<bool> autoCheckUpdate() async {
-    final setting = ref.read(appSettingProvider);
-    if (!setting.autoCheckUpdate) return false;
-    final Map<String, dynamic>? res;
-    try {
-      res = await request.checkForUpdate(setting.updateChannel);
-    } catch (error) {
-      commonPrint.log(
-        'checkForUpdate failed: ${compactError(error)}',
-        logLevel: LogLevel.warning,
-      );
-      return false;
-    }
-    await checkUpdateResultHandle(data: res);
-    return res != null;
-  }
-
-  TextSpan _releaseSpan(BuildContext context, String tagName, String? body) {
-    final version = parseReleaseChangelog(body);
-    return TextSpan(
-      text: '$tagName \n',
-      style: AppTextStyle.title2.of(context),
-      children: version == null
-          ? [
-              TextSpan(text: '\n', style: AppTextStyle.subheadline.of(context)),
-              for (final submit in parseReleaseBody(body))
-                TextSpan(
-                  text: '- $submit \n',
-                  style: AppTextStyle.subheadline.of(context),
-                ),
-            ]
-          : _changelogSpans(context, version),
-    );
-  }
-
-  List<TextSpan> _changelogSpans(
-    BuildContext context,
-    ChangelogVersion version,
-  ) {
-    return [
-      for (final group in version.visibleGroups) ...[
-        TextSpan(
-          text:
-              '\n${changelogGroupTitle(currentAppLocalizations, group.type)}\n',
-          style: AppTextStyle.subheadline
-              .of(context, emphasized: true)
-              .copyWith(
-                color: group.type == ChangelogType.breaking
-                    ? context.colorScheme.error
-                    : context.colorScheme.primary,
-              ),
-        ),
-        for (final entry in group.entries)
-          TextSpan(
-            text: '• ${entry.text}\n',
-            style: AppTextStyle.subheadline.of(context),
+    _trafficSubscription = _core.api
+        .watchTraffic(
+          intervalMs: 1000,
+          onlyProxy: onlyProxy,
+          changesOnly: _trafficFeed == TrafficFeed.changesOnly,
+        )
+        .listen(
+          (sample) {
+            ref
+                .read(trafficsProvider.notifier)
+                .addTraffic(trafficOf(sample.up, sample.down));
+            ref.read(totalTrafficProvider.notifier).value = trafficOf(
+              sample.totalUp,
+              sample.totalDown,
+            );
+          },
+          onError: (Object error) => commonPrint.log(
+            'traffic feed error: ${compactError(error)}',
+            logLevel: coreFailureLogLevel(error),
           ),
-      ],
-    ];
-  }
-
-  Future<void> checkUpdateResultHandle({
-    Map<String, dynamic>? data,
-    bool isUser = false,
-  }) async {
-    if (data != null) {
-      final context = globalState.navigatorKey.currentContext!;
-      final tag = data['tag_name'] as String;
-      final asset = selfUpdateAsset;
-      final res = await dialogs.showMessage(
-        title: currentAppLocalizations.discoverNewVersion,
-        message: _releaseSpan(context, tag, data['body'] as String?),
-        confirmText: asset == null
-            ? currentAppLocalizations.goDownload
-            : currentAppLocalizations.update,
-        cancelText: isUser ? null : currentAppLocalizations.noLongerRemind,
-      );
-      if (res == true) {
-        if (asset == null) {
-          _openReleasePage(tag);
-        } else {
-          unawaited(_downloadUpdate(tag, updateAssetName(tag, asset)));
-        }
-      } else if (!isUser && res == false) {
-        ref
-            .read(appSettingProvider.notifier)
-            .update((state) => state.copyWith(autoCheckUpdate: false));
-      }
-    } else if (isUser) {
-      unawaited(
-        dialogs.showAlert(
-          title: currentAppLocalizations.checkUpdate,
-          message: TextSpan(text: currentAppLocalizations.checkUpdateError),
-        ),
-      );
-    }
-  }
-
-  void _openReleasePage(String tag) {
-    unawaited(openReleasePage(tag));
-  }
-
-  /// Downloads the latest release for this build even when it is not newer.
-  Future<void> testUpdateDownload() async {
-    final asset = selfUpdateAsset;
-    if (asset == null || ref.read(updateDownloadStateProvider) != null) {
-      return;
-    }
-    final channel = ref.read(appSettingProvider).updateChannel;
-    final release = await globalState.loadingRun(
-      () => request.newestRelease(channel),
-      title: currentAppLocalizations.updateDownloadTest,
-      tag: LoadingTag.checkUpdate,
-    );
-    if (release == null) return;
-    final tag = release['tag_name'] as String;
-    await _downloadUpdate(tag, updateAssetName(tag, asset));
-  }
-
-  Future<void> _downloadUpdate(String tag, String name) async {
-    final download = ref.read(updateDownloadStateProvider.notifier);
-    if (download.value != null) return;
-    final cancelToken = CancelToken();
-    _updateCancelToken = cancelToken;
-    download.value = UpdateDownloading(tag);
-    dialogs.showBanner(currentAppLocalizations.updateDownloadStarted);
-    try {
-      final directory = await appPath.updateDirPath;
-      await clearUpdateDownloads();
-      await Directory(directory).create(recursive: true);
-      var shown = 0;
-      final path = await request.downloadVerifiedRelease(
-        tag: tag,
-        name: name,
-        directory: directory,
-        cancelToken: cancelToken,
-        onReceiveProgress: (received, total) {
-          // Every chunk would otherwise rebuild the status on its own frame.
-          final step = total > 0 ? total / 100 : 1 << 20;
-          if (received - shown < step && received != total) return;
-          shown = received;
-          download.value = UpdateDownloading(
-            tag,
-            received: received,
-            total: total,
-          );
-        },
-      );
-      final ready = switch (macosAppUpdate) {
-        final macos? => await macos.stage(path, directory),
-        null => path,
-      };
-      if (cancelToken.cancelError case final cancelled?) throw cancelled;
-      download.value = UpdateReady(tag, ready);
-      dialogs.showBanner(
-        currentAppLocalizations.updateReadyTip,
-        level: BannerLevel.success,
-        onTap: () => unawaited(installUpdate()),
-      );
-    } catch (error) {
-      download.value = null;
-      await clearUpdateDownloads();
-      if (error is DioException && CancelToken.isCancel(error)) {
-        return;
-      }
-      if (error is ReleaseFileMissingException) {
-        _openReleasePage(tag);
-        dialogs.showBanner(currentAppLocalizations.updateFileMissing);
-        return;
-      }
-      commonPrint.log(
-        'Update download failed: ${compactError(error)}',
-        logLevel: LogLevel.warning,
-      );
-      await _showUpdateFailure(
-        tag,
-        userFacingErrorMessage(error, currentAppLocalizations),
-      );
-    } finally {
-      if (identical(_updateCancelToken, cancelToken)) {
-        _updateCancelToken = null;
-      }
-    }
-  }
-
-  void cancelUpdateDownload() {
-    _updateCancelToken?.cancel();
-  }
-
-  Future<void> discardUpdate() async {
-    if (ref.read(updateDownloadStateProvider) is! UpdateReady) return;
-    ref.read(updateDownloadStateProvider.notifier).value = null;
-    await clearUpdateDownloads();
-  }
-
-  Future<void> installUpdate() async {
-    final download = ref.read(updateDownloadStateProvider);
-    if (download is! UpdateReady) return;
-    if (system.isAndroid) {
-      ref.read(updateDownloadStateProvider.notifier).value = null;
-      final status = await app?.installPackage(download.path);
-      await clearUpdateDownloads();
-      if (status != null && packageInstallFailed(status)) {
-        await _showUpdateFailure(
-          download.tag,
-          currentAppLocalizations.updateInstallFailed,
         );
-      }
-      return;
-    }
-    if (macosAppUpdate case final macos?) {
-      await _installMacosUpdate(macos, download);
-      return;
-    }
-    final started = windows?.runas(download.path, windowsUpdateArguments(pid));
-    if (started == true) {
-      await ref.read(systemActionProvider.notifier).handleExit();
-    } else if (started == false) {
-      await _showUpdateFailure(
-        download.tag,
-        currentAppLocalizations.updateInstallFailed,
-      );
-    }
-  }
-
-  Future<void> _installMacosUpdate(
-    MacosAppUpdate macos,
-    UpdateReady download,
-  ) async {
-    try {
-      final started = await macos.install(
-        staged: download.path,
-        tag: download.tag,
-        marker: await macosInstallFailurePath,
-      );
-      if (!started) return;
-    } catch (error) {
-      commonPrint.log(
-        'Update install failed: ${compactError(error)}',
-        logLevel: LogLevel.warning,
-      );
-      await _showUpdateFailure(
-        download.tag,
-        currentAppLocalizations.updateInstallFailed,
-      );
-      return;
-    }
-    await ref.read(systemActionProvider.notifier).handleExit();
-  }
-
-  /// Clears what an earlier update left behind and reports a macOS install
-  /// that could not finish after the app quit.
-  Future<void> settleUpdateDownloads() async {
-    final failure = system.isMacOS
-        ? await takeMacosInstallFailure(await macosInstallFailurePath)
-        : null;
-    await clearUpdateDownloads();
-    if (failure == null) return;
-    commonPrint.log(
-      'Update install failed: ${failure.reason}',
-      logLevel: LogLevel.warning,
-    );
-    await _showUpdateFailure(
-      failure.tag,
-      currentAppLocalizations.updateInstallFailed,
-    );
-  }
-
-  Future<void> _showUpdateFailure(String tag, String message) async {
-    final res = await dialogs.showMessage(
-      title: currentAppLocalizations.updateFailed,
-      message: TextSpan(text: message),
-      confirmText: currentAppLocalizations.goDownload,
-    );
-    if (res == true) {
-      _openReleasePage(tag);
-    }
   }
 }

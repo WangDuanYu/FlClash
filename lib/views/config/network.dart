@@ -1,10 +1,15 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/mitm_network.dart';
+import 'package:fl_clash/core/desktop/privilege.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/form/form.dart';
 import 'package:fl_clash/models/models.dart';
+import 'package:fl_clash/providers/action.dart';
 import 'package:fl_clash/providers/config.dart';
+import 'package:fl_clash/providers/mitm.dart';
 import 'package:fl_clash/views/config/override.dart';
 import 'package:fl_clash/views/config/tun.dart';
 import 'package:fl_clash/widgets/widgets.dart';
@@ -41,11 +46,13 @@ ConfigToggleItem _vpnToggle({
   required ConfigLabel title,
   required bool Function(VpnProps state) select,
   required _VpnUpdate<bool> update,
+  bool enabled = true,
 }) {
   return ConfigToggleItem(
     title: title,
     selector: vpnSettingProvider.select(select),
     onChanged: _vpnWriter(update),
+    enabled: enabled,
   );
 }
 
@@ -81,10 +88,9 @@ class TUNItem extends ConsumerWidget {
   Widget build(BuildContext context, ref) {
     return ConfigToggleItem(
       title: (l) => l.tun,
-      selector: patchClashConfigProvider.select((state) => state.tun.enable),
-      onChanged: _tunWriter(
-        (state, value) => state.copyWith.tun(enable: value),
-      ),
+      selector: patchClashConfigProvider.select((s) => s.tun.enable),
+      onChanged: (ref, value) =>
+          ref.read(setupActionProvider.notifier).setTun(value),
     );
   }
 }
@@ -141,6 +147,58 @@ class Ipv6Item extends ConsumerWidget {
   }
 }
 
+class _VpnAddressItem extends ConsumerWidget {
+  const _VpnAddressItem({required this.ipv6});
+
+  final bool ipv6;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l = context.appLocalizations;
+    final family = ipv6 ? 'IPv6' : 'IPv4';
+    final title = l.vpnAddress(family);
+    final enabled =
+        !ipv6 || ref.watch(vpnSettingProvider.select((s) => s.ipv6));
+    final address = ref.watch(
+      vpnSettingProvider.select((s) => ipv6 ? s.inet6Address : s.inet4Address),
+    );
+    final subtitle = Text(address.isEmpty ? l.defaultText : address);
+    if (!enabled) {
+      return Opacity(
+        opacity: 0.38,
+        child: ListItem(title: Text(title), subtitle: subtitle),
+      );
+    }
+    return ListItem.input(
+      title: Text(title),
+      subtitle: subtitle,
+      dialogTitle: title,
+      value: address,
+      resetValue: '',
+      hintText: l.defaultText,
+      keyboardType: TextInputType.url,
+      validator: (text) =>
+          switch (vpnAddressError(text?.trim() ?? '', ipv6: ipv6)) {
+            VpnAddressError.invalid => l.invalidVpnAddress(family),
+            VpnAddressError.noRoom =>
+              ipv6 ? l.vpnAddressSpace6 : l.vpnAddressSpace4,
+            null => null,
+          },
+      onChanged: (text) {
+        final value = text?.trim();
+        if (!context.mounted || value == null || value == address) return;
+        ref
+            .read(vpnSettingProvider.notifier)
+            .update(
+              (s) => ipv6
+                  ? s.copyWith(inet6Address: value)
+                  : s.copyWith(inet4Address: value),
+            );
+      },
+    );
+  }
+}
+
 class DNSHijackingItem extends ConsumerWidget {
   const DNSHijackingItem({super.key});
 
@@ -150,181 +208,6 @@ class DNSHijackingItem extends ConsumerWidget {
       title: (l) => l.dnsHijacking,
       select: (state) => state.dnsHijacking,
       update: (state, value) => state.copyWith(dnsHijacking: value),
-    );
-  }
-}
-
-class IncludeAllNetworksItem extends ConsumerWidget {
-  const IncludeAllNetworksItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => l.includeAllNetworks,
-      select: (state) => state.includeAllNetworks,
-      update: (state, value) => state.copyWith(includeAllNetworks: value),
-    );
-  }
-}
-
-class ExcludeLocalNetworksItem extends ConsumerWidget {
-  const ExcludeLocalNetworksItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => l.excludeLocalNetworks,
-      select: (state) => state.excludeLocalNetworks,
-      update: (state, value) => state.copyWith(excludeLocalNetworks: value),
-    );
-  }
-}
-
-class ExcludeAPNsItem extends ConsumerWidget {
-  const ExcludeAPNsItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => l.excludeAPNs,
-      select: (state) => state.excludeAPNs,
-      update: (state, value) => state.copyWith(excludeAPNs: value),
-    );
-  }
-}
-
-class ExcludeCellularServicesItem extends ConsumerWidget {
-  const ExcludeCellularServicesItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => l.excludeCellularServices,
-      select: (state) => state.excludeCellularServices,
-      update: (state, value) => state.copyWith(excludeCellularServices: value),
-    );
-  }
-}
-
-class EnforceRoutesItem extends ConsumerWidget {
-  const EnforceRoutesItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => l.enforceRoutes,
-      select: (state) => state.enforceRoutes,
-      update: (state, value) => state.copyWith(enforceRoutes: value),
-    );
-  }
-}
-
-class ExcludeDeviceCommunicationItem extends ConsumerWidget {
-  const ExcludeDeviceCommunicationItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => l.excludeDeviceCommunication,
-      select: (state) => state.excludeDeviceCommunication,
-      update: (state, value) =>
-          state.copyWith(excludeDeviceCommunication: value),
-    );
-  }
-}
-
-class TunStackItem extends ConsumerWidget {
-  const TunStackItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigOptionsItem<TunStack>(
-      title: (l) => l.stackMode,
-      options: TunStack.values,
-      textBuilder: (stack) => stack.name,
-      selector: patchClashConfigProvider.select((state) => state.tun.stack),
-      onChanged: _tunWriter((state, value) => state.copyWith.tun(stack: value)),
-    );
-  }
-}
-
-class DisableIcmpForwardingItem extends ConsumerWidget {
-  const DisableIcmpForwardingItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigToggleItem(
-      title: (l) => l.disableIcmpForwarding,
-      selector: patchClashConfigProvider.select(
-        (state) => state.tun.disableIcmpForwarding,
-      ),
-      onChanged: _tunWriter(
-        (state, value) => state.copyWith.tun(disableIcmpForwarding: value),
-      ),
-    );
-  }
-}
-
-class LoopbackDeviceItem extends ConsumerWidget {
-  const LoopbackDeviceItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigToggleItem(
-      title: (l) => l.loopbackDevice,
-      selector: patchClashConfigProvider.select(
-        (state) => state.tun.loopbackDevice,
-      ),
-      onChanged: _tunWriter(
-        (state, value) => state.copyWith.tun(loopbackDevice: value),
-      ),
-    );
-  }
-}
-
-class EndpointIndependentNatItem extends ConsumerWidget {
-  const EndpointIndependentNatItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigToggleItem(
-      title: (l) => l.endpointIndependentNat,
-      selector: patchClashConfigProvider.select(
-        (state) => state.tun.endpointIndependentNat,
-      ),
-      onChanged: _tunWriter(
-        (state, value) => state.copyWith.tun(endpointIndependentNat: value),
-      ),
-    );
-  }
-}
-
-class RecvMsgXItem extends ConsumerWidget {
-  const RecvMsgXItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigToggleItem(
-      title: (l) => l.recvMsgX,
-      selector: patchClashConfigProvider.select((state) => state.tun.recvMsgX),
-      onChanged: _tunWriter(
-        (state, value) => state.copyWith.tun(recvMsgX: value),
-      ),
-    );
-  }
-}
-
-class SendMsgXItem extends ConsumerWidget {
-  const SendMsgXItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigToggleItem(
-      title: (l) => l.sendMsgX,
-      selector: patchClashConfigProvider.select((state) => state.tun.sendMsgX),
-      onChanged: _tunWriter(
-        (state, value) => state.copyWith.tun(sendMsgX: value),
-      ),
     );
   }
 }
@@ -361,6 +244,7 @@ class InterfaceNameItem extends ConsumerWidget {
     return ConfigTextItem(
       title: (l) => l.interfaceName,
       maxLength: TextInputLimits.name,
+      keyboardType: TextInputType.url,
       selector: patchClashConfigProvider.select((state) => state.interfaceName),
       onChanged: _tunWriter(
         (state, value) => state.copyWith(interfaceName: value.trim()),
@@ -387,8 +271,13 @@ class BypassDomainItem extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, ref) {
+    final module = ref
+        .watch(mitmTakeoverProvider)
+        .value
+        ?.keys[MitmNetworkKey.bypassDomain];
     return ConfigListEditItem(
       title: (l) => l.bypassDomain,
+      subtitle: module == null ? null : (l) => l.mitmChangeReplacedBy(module),
       itemMaxLength: TextInputLimits.domain,
       itemSubtitle: (item, l) =>
           item == windowsLocalBypass ? l.bypassLocalWindowsOnly : null,
@@ -414,22 +303,6 @@ class RouteAddressItem extends ConsumerWidget {
       ),
       onChanged: _tunWriter(
         (state, value) => state.copyWith.tun(routeAddress: value),
-      ),
-    );
-  }
-}
-
-class DnsHijackItem extends ConsumerWidget {
-  const DnsHijackItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigListEditItem(
-      title: (l) => l.dnsHijackList,
-      itemMaxLength: TextInputLimits.cidr,
-      selector: patchClashConfigProvider.select((state) => state.tun.dnsHijack),
-      onChanged: _tunWriter(
-        (state, value) => state.copyWith.tun(dnsHijack: value),
       ),
     );
   }
@@ -481,10 +354,15 @@ class LoopbackItem extends StatelessWidget {
     return ListItem(
       title: Text(context.appLocalizations.loopback),
       onTap: () {
-        windows?.runas(
-          '"${join(dirname(Platform.resolvedExecutable), "EnableLoopback.exe")}"',
-          '',
-        );
+        final win = windows;
+        if (win != null) {
+          unawaited(
+            win.runas(
+              '"${join(dirname(Platform.resolvedExecutable), "EnableLoopback.exe")}"',
+              '',
+            ),
+          );
+        }
       },
     );
   }
@@ -546,11 +424,10 @@ class _NumberItem extends ConsumerWidget {
   }
 }
 
-// The mobile VPN services start from these rows; the desktop TUN takes the
+// Android's VPN service starts from these rows; the desktop TUN takes the
 // same keys as overrides, so a profile's own values apply unless picked.
-List<Widget> tunItems({required bool isMipsStack}) {
+List<Widget> tunItems({String? module}) {
   return [
-    const TunStackItem(),
     _NumberItem(
       title: (l) => 'MTU',
       min: minTunMtu,
@@ -558,33 +435,46 @@ List<Widget> tunItems({required bool isMipsStack}) {
       select: (state) => state.tun.mtu,
       update: (state, value) => state.copyWith.tun(mtu: value),
     ),
-    if (isMipsStack)
-      ConfigOptionsItem<String>(
-        title: (l) => l.congestionController,
-        options: congestionControllers,
-        textBuilder: (value) => value,
-        selector: patchClashConfigProvider.select(
-          (state) => state.tun.congestionController,
-        ),
-        onChanged: _tunWriter(
-          (state, value) => state.copyWith.tun(congestionController: value),
-        ),
+    ConfigOptionsItem<String>(
+      title: (l) => l.congestionController,
+      options: congestionControllers,
+      available: tunCongestionAvailable,
+      textBuilder: (value) => value,
+      selector: patchClashConfigProvider.select(
+        (state) => state.tun.congestionController,
       ),
-    const DisableIcmpForwardingItem(),
-    const EndpointIndependentNatItem(),
-    const RecvMsgXItem(),
-    const SendMsgXItem(),
-    _NumberItem(
-      title: (l) => l.udpTimeout,
-      isSeconds: true,
-      select: (state) => state.tun.udpTimeout,
-      update: (state, value) => state.copyWith.tun(udpTimeout: value),
+      onChanged: _tunWriter(
+        (state, value) => state.copyWith.tun(congestionController: value),
+      ),
     ),
     const BypassPrivateRouteItem(),
     const RouteAddressItem(),
-    if (system.isIOS) const LoopbackDeviceItem(),
+    ConfigToggleItem(
+      title: (l) => l.disableIcmpForwarding,
+      selector: patchClashConfigProvider.select(
+        (state) => state.tunOverride.disableIcmpForwarding,
+      ),
+      onChanged: _tunWriter(
+        (state, value) => state.copyWith(
+          tunOverride: state.tunOverride.copyWith(
+            disableIcmpForwarding: value,
+          ),
+          tunOverrideKeys: {...state.tunOverrideKeys, TunOverrideKey.disableIcmpForwarding},
+        ),
+      ),
+    ),
+    _NumberItem(
+      title: (l) => l.udpTimeout,
+      isSeconds: true,
+      select: (state) => state.tunOverride.udpTimeout,
+      update: (state, value) => state.copyWith(
+        tunOverride: state.tunOverride.copyWith(udpTimeout: value),
+        tunOverrideKeys: {...state.tunOverrideKeys, TunOverrideKey.udpTimeout},
+      ),
+    ),
     ConfigListEditItem(
       title: (l) => l.routeExcludeAddress,
+      subtitle: module == null ? null : (l) => l.mitmChangeReplacedBy(module),
       itemMaxLength: TextInputLimits.cidr,
       itemValidator: validateCidr,
       selector: patchClashConfigProvider.select(
@@ -594,7 +484,19 @@ List<Widget> tunItems({required bool isMipsStack}) {
         (state, value) => state.copyWith.tun(routeExcludeAddress: value),
       ),
     ),
-    const DnsHijackItem(),
+    ConfigListEditItem(
+      title: (l) => l.dnsHijacking,
+      itemMaxLength: TextInputLimits.cidr,
+      selector: patchClashConfigProvider.select(
+        (state) => state.tunOverride.dnsHijack,
+      ),
+      onChanged: _tunWriter(
+        (state, value) => state.copyWith(
+          tunOverride: state.tunOverride.copyWith(dnsHijack: value),
+          tunOverrideKeys: {...state.tunOverrideKeys, TunOverrideKey.dnsHijack},
+        ),
+      ),
+    ),
   ];
 }
 
@@ -614,14 +516,14 @@ class TunSection extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final appLocalizations = context.appLocalizations;
     if (!isDesktop) {
-      final isMipsStack = ref.watch(
-        patchClashConfigProvider.select(
-          (state) => state.tun.stack == TunStack.mips,
+      final module = ref.watch(
+        mitmTakeoverProvider.select(
+          (value) => value.value?.keys[MitmNetworkKey.routeExcludeAddress],
         ),
       );
       return generateSection(
         title: appLocalizations.tun,
-        items: tunItems(isMipsStack: isMipsStack),
+        items: tunItems(module: module),
       );
     }
     return OverrideSection(
@@ -637,7 +539,7 @@ class TunSection extends ConsumerWidget {
 List<Widget> outboundItems({
   required bool isDesktop,
   required bool isLinux,
-  required bool isIOS,
+  bool isIOS = false,
 }) {
   return [
     if (isDesktop || isIOS) ...[
@@ -678,9 +580,7 @@ List<Widget> networkOptionsItems({
 }) {
   return [
     if (isDesktop) const TUNItem(),
-    if (isDesktop) const TunStackItem(),
-    // mihomo's DefaultSocketHook ignores interface-name on Android
-    // (core/lib.go installHooks, vendored dialer.go), so these rows only
+    // The recipe's patch drops interface-name on Android, so these rows only
     // apply on desktop.
     if (isDesktop) ...[
       const InterfaceNameModeItem(),
@@ -689,33 +589,8 @@ List<Widget> networkOptionsItems({
   ];
 }
 
-List<Widget> vpnSectionItems({required bool isIOS}) {
-  return [
-    const VpnSystemProxyItem(),
-    const BypassDomainItem(),
-    // The iOS extension never reads allow-bypass (no per-app bypass API).
-    if (!isIOS) const AllowBypassItem(),
-    const Ipv6Item(),
-    const DNSHijackingItem(),
-  ];
-}
-
-List<Widget> iosTunnelSectionItems() {
-  return const [
-    IncludeAllNetworksItem(),
-    // The exclusions below only take effect with include-all-networks on.
-    ExcludeLocalNetworksItem(),
-    ExcludeAPNsItem(),
-    ExcludeCellularServicesItem(),
-    EnforceRoutesItem(),
-    ExcludeDeviceCommunicationItem(),
-  ];
-}
-
 class VpnSections extends ConsumerWidget {
-  const VpnSections({super.key, required this.isIOS});
-
-  final bool isIOS;
+  const VpnSections({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -723,16 +598,25 @@ class VpnSections extends ConsumerWidget {
     final authenticationEnable = ref.watch(
       networkSettingProvider.select((state) => state.authentication.enable),
     );
-    return Column(
+    return SectionColumn(
       children: [
         generateSection(items: const [VPNItem()]),
         generateSection(
           title: 'VPN',
-          items: vpnSectionItems(isIOS: isIOS),
+          items: const [
+            VpnSystemProxyItem(),
+            BypassDomainItem(),
+            AllowBypassItem(),
+            _VpnAddressItem(ipv6: false),
+            Ipv6Item(),
+            _VpnAddressItem(ipv6: true),
+            DNSHijackingItem(),
+          ],
           footer: [
             if (authenticationEnable)
               appLocalizations.authenticationSystemProxyDesc,
             appLocalizations.bypassDomainDesc,
+            appLocalizations.vpnAddressHint,
           ].join('\n'),
         ),
       ],
@@ -740,17 +624,66 @@ class VpnSections extends ConsumerWidget {
   }
 }
 
-class IncludeAllNetworksSection extends StatelessWidget {
-  const IncludeAllNetworksSection({super.key, required this.isIOS});
-
-  final bool isIOS;
+/// The iOS system tunnel options (NEVPNProtocol). The exclusions only
+/// apply while include-all-networks is on (local networks also under
+/// enforce-routes), and the system ignores enforce-routes while
+/// include-all-networks is on, so those rows grey out accordingly.
+class IosVpnSections extends ConsumerWidget {
+  const IosVpnSections({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    if (!isIOS) return const SizedBox.shrink();
+  Widget build(BuildContext context, WidgetRef ref) {
+    final includeAll = ref.watch(
+      vpnSettingProvider.select((state) => state.iosIncludeAllNetworks),
+    );
+    final enforceRoutes = ref.watch(
+      vpnSettingProvider.select((state) => state.iosEnforceRoutes),
+    );
     return generateSection(
-      title: context.appLocalizations.includeAllNetworks,
-      items: iosTunnelSectionItems(),
+      title: 'VPN',
+      items: [
+        const Ipv6Item(),
+        _vpnToggle(
+          title: (l) => l.includeAllNetworks,
+          select: (state) => state.iosIncludeAllNetworks,
+          update: (state, value) =>
+              state.copyWith(iosIncludeAllNetworks: value),
+        ),
+        _vpnToggle(
+          title: (l) => l.excludeLocalNetworks,
+          select: (state) => state.iosExcludeLocalNetworks,
+          update: (state, value) =>
+              state.copyWith(iosExcludeLocalNetworks: value),
+          enabled: includeAll || enforceRoutes,
+        ),
+        _vpnToggle(
+          title: (l) => l.excludeCellularServices,
+          select: (state) => state.iosExcludeCellularServices,
+          update: (state, value) =>
+              state.copyWith(iosExcludeCellularServices: value),
+          enabled: includeAll,
+        ),
+        _vpnToggle(
+          title: (l) => l.excludeApns,
+          select: (state) => state.iosExcludeApns,
+          update: (state, value) => state.copyWith(iosExcludeApns: value),
+          enabled: includeAll,
+        ),
+        _vpnToggle(
+          title: (l) => l.loopbackDevice,
+          select: (state) => state.iosLoopbackDevice,
+          update: (state, value) =>
+              state.copyWith(iosLoopbackDevice: value),
+        ),
+        _vpnToggle(
+          title: (l) => l.enforceRoutes,
+          select: (state) => state.iosEnforceRoutes,
+          update: (state, value) => state.copyWith(iosEnforceRoutes: value),
+          enabled: !includeAll,
+        ),
+      ],
+      footer:
+          '${context.appLocalizations.iosTunnelOptionsDesc}\n${context.appLocalizations.loopbackDeviceDesc}',
     );
   }
 }
@@ -803,13 +736,10 @@ class NetworkListView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      padding: context.listInsets.page().copyWith(
-        top: context.sectionsTopPadding,
-        bottom: 16 + context.bottomInset,
-      ),
+    return SectionsView(
       children: [
-        if (system.isMobile) VpnSections(isIOS: system.isIOS),
+        if (system.isAndroid) const VpnSections(),
+        if (system.isIOS) const IosVpnSections(),
         if (system.isDesktop) const SystemProxySection(),
         const NetworkOptionsSection(),
         TunSection(
@@ -817,7 +747,6 @@ class NetworkListView extends StatelessWidget {
           isLinux: system.isLinux,
           isWindows: system.isWindows,
         ),
-        IncludeAllNetworksSection(isIOS: system.isIOS),
       ],
     );
   }

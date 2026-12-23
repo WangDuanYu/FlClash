@@ -9,14 +9,30 @@ class SceneDelegate: FlutterSceneDelegate {
     return .minimal
   }
 
+  // Cold-start links and shortcuts arrive in the connection options.
   override func scene(
     _ scene: UIScene,
     willConnectTo session: UISceneSession,
     options connectionOptions: UIScene.ConnectionOptions
   ) {
     super.scene(scene, willConnectTo: session, options: connectionOptions)
-    if let shortcutItem = connectionOptions.shortcutItem {
-      handleShortcutItem(shortcutItem)
+    for context in connectionOptions.urlContexts {
+      LinkChannel.receive(context.url)
+    }
+    if let shortcutItem = connectionOptions.shortcutItem,
+      shortcutItem.type == LinkChannel.toggleTunnelShortcutType
+    {
+      ServiceChannel.requestShortcutToggle()
+    }
+  }
+
+  override func scene(
+    _ scene: UIScene,
+    openURLContexts URLContexts: Set<UIOpenURLContext>
+  ) {
+    super.scene(scene, openURLContexts: URLContexts)
+    for context in URLContexts {
+      LinkChannel.receive(context.url)
     }
   }
 
@@ -25,14 +41,13 @@ class SceneDelegate: FlutterSceneDelegate {
     performActionFor shortcutItem: UIApplicationShortcutItem,
     completionHandler: @escaping (Bool) -> Void
   ) {
-    handleShortcutItem(shortcutItem)
-    completionHandler(true)
-  }
-
-  private func handleShortcutItem(_ shortcutItem: UIApplicationShortcutItem) {
-    guard let action = QuickAction(rawValue: shortcutItem.type) else {
-      return
+    super.windowScene(
+      windowScene,
+      performActionFor: shortcutItem,
+      completionHandler: completionHandler
+    )
+    if shortcutItem.type == LinkChannel.toggleTunnelShortcutType {
+      ServiceChannel.requestShortcutToggle()
     }
-    ServiceChannel.request(action)
   }
 }

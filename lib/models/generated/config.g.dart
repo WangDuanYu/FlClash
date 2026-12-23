@@ -21,9 +21,24 @@ _AppSettingProps _$AppSettingPropsFromJson(
   dashboardWidgets: json['dashboardWidgets'] == null
       ? defaultDashboardWidgets
       : dashboardWidgetsFromJson(json['dashboardWidgets'] as List?),
+  dashboardSlots: json['dashboardSlots'] == null
+      ? defaultDashboardSlots
+      : dashboardSlotsFromJson(json['dashboardSlots'] as List?),
+  statusCardStyle:
+      $enumDecodeNullable(_$StatusCardStyleEnumMap, json['statusCardStyle']) ??
+      StatusCardStyle.formal,
+  statusCardExitAddress: json['statusCardExitAddress'] as bool? ?? true,
+  memoryTrend: json['memoryTrend'] as bool? ?? false,
+      usageRing: json['usageRing'] as bool? ?? false,
+  serviceStatusStyle: serviceStatusStyleFromJson(
+    json['serviceStatusStyle'] as String?,
+  ),
   onlyStatisticsProxy: json['onlyStatisticsProxy'] as bool? ?? false,
+  trafficStatistics: json['trafficStatistics'] as bool? ?? true,
   showNotificationStopAction:
       json['showNotificationStopAction'] as bool? ?? true,
+  iosTunnelDisconnectNotification:
+      json['iosTunnelDisconnectNotification'] as bool? ?? false,
   autoLaunch: json['autoLaunch'] as bool? ?? false,
   silentLaunch: json['silentLaunch'] as bool? ?? false,
   autoRun: json['autoRun'] as bool? ?? false,
@@ -39,9 +54,9 @@ _AppSettingProps _$AppSettingPropsFromJson(
       TabAnimation.fade,
   floatingNavigationBar: json['floatingNavigationBar'] as bool? ?? true,
   autoCheckUpdate: json['autoCheckUpdate'] as bool? ?? true,
-  updateChannel:
-      $enumDecodeNullable(_$UpdateChannelEnumMap, json['updateChannel']) ??
-      UpdateChannel.stable,
+  updateChannel: json['updateChannel'] == null
+      ? UpdateChannel.stable
+      : updateChannelFromJson(json['updateChannel'] as String?),
   sidebarExpanded:
       _readSidebarExpanded(json, 'sidebarExpanded') as bool? ?? true,
   acceptedDisclaimerVersion:
@@ -53,7 +68,6 @@ _AppSettingProps _$AppSettingPropsFromJson(
       $enumDecodeNullable(_$RestoreStrategyEnumMap, json['restoreStrategy']) ??
       RestoreStrategy.compatible,
   showTrayTitle: json['showTrayTitle'] as bool? ?? true,
-  showEnvBanner: json['showEnvBanner'] as bool? ?? true,
   monochromeTrayIcon: json['monochromeTrayIcon'] as bool? ?? true,
   checkCertificate: json['checkCertificate'] as bool? ?? true,
   userAgents:
@@ -91,54 +105,84 @@ _AppSettingProps _$AppSettingPropsFromJson(
         ),
       ) ??
       const {},
+  usagePeriod:
+      $enumDecodeNullable(_$UsagePeriodEnumMap, json['usagePeriod']) ??
+      UsagePeriod.day,
+  requestsView: json['requestsView'] == null
+      ? const RequestsViewProps()
+      : RequestsViewProps.fromJson(
+          json['requestsView'] as Map<String, dynamic>,
+        ),
+  faceIdLock: json['faceIdLock'] as bool? ?? false,
+  hapticFeedback: json['hapticFeedback'] as bool? ?? true,
 );
 
-Map<String, dynamic> _$AppSettingPropsToJson(_AppSettingProps instance) =>
-    <String, dynamic>{
-      'locale': instance.locale,
-      'dashboardWidgets': instance.dashboardWidgets
-          .map((e) => _$DashboardWidgetEnumMap[e]!)
-          .toList(),
-      'onlyStatisticsProxy': instance.onlyStatisticsProxy,
-      'showNotificationStopAction': instance.showNotificationStopAction,
-      'autoLaunch': instance.autoLaunch,
-      'silentLaunch': instance.silentLaunch,
-      'autoRun': instance.autoRun,
-      'openLogs': instance.openLogs,
-      'closeConnections': instance.closeConnections,
-      'delayTestTimeout': instance.delayTestTimeout,
-      'tabAnimation': _$TabAnimationEnumMap[instance.tabAnimation]!,
-      'floatingNavigationBar': instance.floatingNavigationBar,
-      'autoCheckUpdate': instance.autoCheckUpdate,
-      'updateChannel': _$UpdateChannelEnumMap[instance.updateChannel]!,
-      'sidebarExpanded': instance.sidebarExpanded,
-      'acceptedDisclaimerVersion': instance.acceptedDisclaimerVersion,
-      'minimizeOnExit': instance.minimizeOnExit,
-      'hidden': instance.hidden,
-      'developerMode': instance.developerMode,
-      'restoreStrategy': _$RestoreStrategyEnumMap[instance.restoreStrategy]!,
-      'showTrayTitle': instance.showTrayTitle,
-      'showEnvBanner': instance.showEnvBanner,
-      'monochromeTrayIcon': instance.monochromeTrayIcon,
-      'checkCertificate': instance.checkCertificate,
-      'userAgents': instance.userAgents,
-      'filters': instance.filters,
-      'hideIp': instance.hideIp,
-      'editorLineWrap': instance.editorLineWrap,
-      'editorFontSize': _$EditorFontSizeEnumMap[instance.editorFontSize]!,
-      'serviceOrder': instance.serviceOrder,
-      'disabledServices': instance.disabledServices,
-      'tableColumnWidths': instance.tableColumnWidths,
-    };
+Map<String, dynamic> _$AppSettingPropsToJson(
+  _AppSettingProps instance,
+) => <String, dynamic>{
+  'locale': instance.locale,
+  'dashboardWidgets': instance.dashboardWidgets
+      .map((e) => _$DashboardWidgetEnumMap[e]!)
+      .toList(),
+  'dashboardSlots': instance.dashboardSlots
+      .map((e) => _$DashboardWidgetEnumMap[e]!)
+      .toList(),
+  'statusCardStyle': _$StatusCardStyleEnumMap[instance.statusCardStyle]!,
+  'statusCardExitAddress': instance.statusCardExitAddress,
+  'memoryTrend': instance.memoryTrend,
+      'usageRing': instance.usageRing,
+  'serviceStatusStyle': _$ServiceStatusStyleEnumMap[instance.serviceStatusStyle]!,
+  'onlyStatisticsProxy': instance.onlyStatisticsProxy,
+  'trafficStatistics': instance.trafficStatistics,
+  'showNotificationStopAction': instance.showNotificationStopAction,
+  'iosTunnelDisconnectNotification': instance.iosTunnelDisconnectNotification,
+  'autoLaunch': instance.autoLaunch,
+  'silentLaunch': instance.silentLaunch,
+  'autoRun': instance.autoRun,
+  'openLogs': instance.openLogs,
+  'closeConnections': instance.closeConnections,
+  'delayTestTimeout': instance.delayTestTimeout,
+  'tabAnimation': _$TabAnimationEnumMap[instance.tabAnimation]!,
+  'floatingNavigationBar': instance.floatingNavigationBar,
+  'autoCheckUpdate': instance.autoCheckUpdate,
+  'updateChannel': _$UpdateChannelEnumMap[instance.updateChannel]!,
+  'sidebarExpanded': instance.sidebarExpanded,
+  'acceptedDisclaimerVersion': instance.acceptedDisclaimerVersion,
+  'minimizeOnExit': instance.minimizeOnExit,
+  'hidden': instance.hidden,
+  'developerMode': instance.developerMode,
+  'restoreStrategy': _$RestoreStrategyEnumMap[instance.restoreStrategy]!,
+  'showTrayTitle': instance.showTrayTitle,
+  'monochromeTrayIcon': instance.monochromeTrayIcon,
+  'checkCertificate': instance.checkCertificate,
+  'userAgents': instance.userAgents,
+  'filters': instance.filters,
+  'hideIp': instance.hideIp,
+  'editorLineWrap': instance.editorLineWrap,
+  'editorFontSize': _$EditorFontSizeEnumMap[instance.editorFontSize]!,
+  'serviceOrder': instance.serviceOrder,
+  'disabledServices': instance.disabledServices,
+  'tableColumnWidths': instance.tableColumnWidths,
+  'usagePeriod': _$UsagePeriodEnumMap[instance.usagePeriod]!,
+  'requestsView': instance.requestsView,
+  'faceIdLock': instance.faceIdLock,
+  'hapticFeedback': instance.hapticFeedback,
+};
+
+const _$StatusCardStyleEnumMap = {
+  StatusCardStyle.formal: 'formal',
+  StatusCardStyle.classic: 'classic',
+  StatusCardStyle.bloom: 'bloom',
+};
+
+const _$ServiceStatusStyleEnumMap = {
+  ServiceStatusStyle.classic: 'classic',
+  ServiceStatusStyle.cardThree: 'cardThree',
+};
 
 const _$TabAnimationEnumMap = {
   TabAnimation.slide: 'slide',
   TabAnimation.fade: 'fade',
-};
-
-const _$UpdateChannelEnumMap = {
-  UpdateChannel.stable: 'stable',
-  UpdateChannel.pre: 'pre',
 };
 
 const _$RestoreStrategyEnumMap = {
@@ -150,6 +194,12 @@ const _$EditorFontSizeEnumMap = {
   EditorFontSize.standard: 'standard',
   EditorFontSize.large: 'large',
   EditorFontSize.extraLarge: 'extraLarge',
+};
+
+const _$UsagePeriodEnumMap = {
+  UsagePeriod.day: 'day',
+  UsagePeriod.week: 'week',
+  UsagePeriod.month: 'month',
 };
 
 const _$DashboardWidgetEnumMap = {
@@ -164,8 +214,120 @@ const _$DashboardWidgetEnumMap = {
   DashboardWidget.connectionStats: 'connectionStats',
   DashboardWidget.intranetIp: 'intranetIp',
   DashboardWidget.memoryInfo: 'memoryInfo',
-  DashboardWidget.zashboard: 'zashboard',
-  DashboardWidget.trafficStatistics: 'trafficStatistics',
+  DashboardWidget.usageToday: 'usageToday',
+};
+
+const _$UpdateChannelEnumMap = {
+  UpdateChannel.stable: 'stable',
+  UpdateChannel.pre: 'pre',
+};
+
+_RequestsViewProps _$RequestsViewPropsFromJson(Map<String, dynamic> json) =>
+    _RequestsViewProps(
+      segment:
+          $enumDecodeNullable(_$RequestsSegmentEnumMap, json['segment']) ??
+          RequestsSegment.connections,
+      filters:
+          (json['filters'] as Map<String, dynamic>?)?.map(
+            (k, e) => MapEntry(
+              $enumDecode(_$RequestsSegmentEnumMap, k),
+              RecordFilterProps.fromJson(e as Map<String, dynamic>),
+            ),
+          ) ??
+          const {},
+    );
+
+Map<String, dynamic> _$RequestsViewPropsToJson(_RequestsViewProps instance) =>
+    <String, dynamic>{
+      'segment': _$RequestsSegmentEnumMap[instance.segment]!,
+      'filters': instance.filters.map(
+        (k, e) => MapEntry(_$RequestsSegmentEnumMap[k]!, e),
+      ),
+    };
+
+const _$RequestsSegmentEnumMap = {
+  RequestsSegment.connections: 'connections',
+  RequestsSegment.http: 'http',
+  RequestsSegment.dns: 'dns',
+};
+
+_RecordFilterProps _$RecordFilterPropsFromJson(Map<String, dynamic> json) =>
+    _RecordFilterProps(
+      status: json['status'] as String?,
+      order:
+          $enumDecodeNullable(_$ConnectionOrderEnumMap, json['order']) ??
+          ConnectionOrder.time,
+      conditions:
+          (json['conditions'] as List<dynamic>?)
+              ?.map((e) => ConditionProps.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      facets:
+          (json['facets'] as List<dynamic>?)
+              ?.map((e) => FacetProps.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+    );
+
+Map<String, dynamic> _$RecordFilterPropsToJson(_RecordFilterProps instance) =>
+    <String, dynamic>{
+      'status': instance.status,
+      'order': _$ConnectionOrderEnumMap[instance.order]!,
+      'conditions': instance.conditions,
+      'facets': instance.facets,
+    };
+
+const _$ConnectionOrderEnumMap = {
+  ConnectionOrder.time: 'time',
+  ConnectionOrder.total: 'total',
+  ConnectionOrder.speed: 'speed',
+};
+
+_ConditionProps _$ConditionPropsFromJson(Map<String, dynamic> json) =>
+    _ConditionProps(
+      field: json['field'] as String,
+      value: json['value'] as String,
+      excludes: json['excludes'] as bool? ?? false,
+      match:
+          $enumDecodeNullable(_$ConditionMatchEnumMap, json['match']) ??
+          ConditionMatch.contains,
+    );
+
+Map<String, dynamic> _$ConditionPropsToJson(_ConditionProps instance) =>
+    <String, dynamic>{
+      'field': instance.field,
+      'value': instance.value,
+      'excludes': instance.excludes,
+      'match': _$ConditionMatchEnumMap[instance.match]!,
+    };
+
+const _$ConditionMatchEnumMap = {
+  ConditionMatch.contains: 'contains',
+  ConditionMatch.equals: 'equals',
+};
+
+_FacetProps _$FacetPropsFromJson(Map<String, dynamic> json) => _FacetProps(
+  kind: $enumDecode(_$RecordFacetKindEnumMap, json['kind']),
+  value: json['value'] as String,
+);
+
+Map<String, dynamic> _$FacetPropsToJson(_FacetProps instance) =>
+    <String, dynamic>{
+      'kind': _$RecordFacetKindEnumMap[instance.kind]!,
+      'value': instance.value,
+    };
+
+const _$RecordFacetKindEnumMap = {
+  RecordFacetKind.network: 'network',
+  RecordFacetKind.rule: 'rule',
+  RecordFacetKind.mitm: 'mitm',
+  RecordFacetKind.app: 'app',
+  RecordFacetKind.proxy: 'proxy',
+  RecordFacetKind.level: 'level',
+  RecordFacetKind.type: 'type',
+  RecordFacetKind.initiator: 'initiator',
+  RecordFacetKind.cache: 'cache',
+  RecordFacetKind.rcode: 'rcode',
 };
 
 _AccessControlProps _$AccessControlPropsFromJson(Map<String, dynamic> json) =>
@@ -230,19 +392,68 @@ Map<String, dynamic> _$WindowPropsToJson(_WindowProps instance) =>
       'scale': instance.scale,
     };
 
+_OnDemandDomainRule _$OnDemandDomainRuleFromJson(Map<String, dynamic> json) =>
+    _OnDemandDomainRule(
+      domain: json['domain'] as String,
+      action:
+          $enumDecodeNullable(
+            _$OnDemandDomainActionEnumMap,
+            json['action'],
+            unknownValue: OnDemandDomainAction.neverConnect,
+          ) ??
+          OnDemandDomainAction.connectIfNeeded,
+    );
+
+Map<String, dynamic> _$OnDemandDomainRuleToJson(_OnDemandDomainRule instance) =>
+    <String, dynamic>{
+      'domain': instance.domain,
+      'action': _$OnDemandDomainActionEnumMap[instance.action]!,
+    };
+
+const _$OnDemandDomainActionEnumMap = {
+  OnDemandDomainAction.connectIfNeeded: 'connectIfNeeded',
+  OnDemandDomainAction.neverConnect: 'neverConnect',
+};
+
 _VpnProps _$VpnPropsFromJson(Map<String, dynamic> json) => _VpnProps(
   enable: json['enable'] as bool? ?? true,
-  systemProxy: json['systemProxy'] as bool? ?? false,
+  systemProxy: json['systemProxy'] as bool? ?? true,
   ipv6: json['ipv6'] as bool? ?? false,
   allowBypass: json['allowBypass'] as bool? ?? true,
   dnsHijacking: json['dnsHijacking'] as bool? ?? false,
-  includeAllNetworks: json['includeAllNetworks'] as bool? ?? false,
-  excludeLocalNetworks: json['excludeLocalNetworks'] as bool? ?? true,
-  excludeAPNs: json['excludeAPNs'] as bool? ?? true,
-  excludeCellularServices: json['excludeCellularServices'] as bool? ?? true,
-  enforceRoutes: json['enforceRoutes'] as bool? ?? false,
-  excludeDeviceCommunication:
-      json['excludeDeviceCommunication'] as bool? ?? true,
+  inet4Address: json['inet4Address'] as String? ?? '',
+  inet6Address: json['inet6Address'] as String? ?? '',
+  iosIncludeAllNetworks: json['iosIncludeAllNetworks'] as bool? ?? false,
+  iosExcludeLocalNetworks: json['iosExcludeLocalNetworks'] as bool? ?? false,
+  iosExcludeCellularServices:
+      json['iosExcludeCellularServices'] as bool? ?? false,
+  iosExcludeApns: json['iosExcludeApns'] as bool? ?? false,
+  iosEnforceRoutes: json['iosEnforceRoutes'] as bool? ?? false,
+  iosLoopbackDevice: json['iosLoopbackDevice'] as bool? ?? false,
+  iosOnDemandWifiAction:
+      $enumDecodeNullable(
+        _$OnDemandInterfaceActionEnumMap,
+        json['iosOnDemandWifiAction'],
+        unknownValue: OnDemandInterfaceAction.off,
+      ) ??
+      OnDemandInterfaceAction.off,
+  iosOnDemandCellularAction:
+      $enumDecodeNullable(
+        _$OnDemandInterfaceActionEnumMap,
+        json['iosOnDemandCellularAction'],
+        unknownValue: OnDemandInterfaceAction.off,
+      ) ??
+      OnDemandInterfaceAction.off,
+  iosOnDemandDomainRules:
+      (json['iosOnDemandDomainRules'] as List<dynamic>?)
+          ?.map((e) => OnDemandDomainRule.fromJson(e as Map<String, dynamic>))
+          .toList() ??
+      const [],
+  iosDnsMatchDomains:
+      (json['iosDnsMatchDomains'] as List<dynamic>?)
+          ?.map((e) => e as String)
+          .toList() ??
+      const [],
   accessControlProps: json['accessControlProps'] == null
       ? defaultAccessControlProps
       : AccessControlProps.fromJson(
@@ -256,13 +467,27 @@ Map<String, dynamic> _$VpnPropsToJson(_VpnProps instance) => <String, dynamic>{
   'ipv6': instance.ipv6,
   'allowBypass': instance.allowBypass,
   'dnsHijacking': instance.dnsHijacking,
-  'includeAllNetworks': instance.includeAllNetworks,
-  'excludeLocalNetworks': instance.excludeLocalNetworks,
-  'excludeAPNs': instance.excludeAPNs,
-  'excludeCellularServices': instance.excludeCellularServices,
-  'enforceRoutes': instance.enforceRoutes,
-  'excludeDeviceCommunication': instance.excludeDeviceCommunication,
+  'inet4Address': instance.inet4Address,
+  'inet6Address': instance.inet6Address,
+  'iosIncludeAllNetworks': instance.iosIncludeAllNetworks,
+  'iosExcludeLocalNetworks': instance.iosExcludeLocalNetworks,
+  'iosExcludeCellularServices': instance.iosExcludeCellularServices,
+  'iosExcludeApns': instance.iosExcludeApns,
+  'iosEnforceRoutes': instance.iosEnforceRoutes,
+  'iosLoopbackDevice': instance.iosLoopbackDevice,
+  'iosOnDemandWifiAction':
+      _$OnDemandInterfaceActionEnumMap[instance.iosOnDemandWifiAction]!,
+  'iosOnDemandCellularAction':
+      _$OnDemandInterfaceActionEnumMap[instance.iosOnDemandCellularAction]!,
+  'iosOnDemandDomainRules': instance.iosOnDemandDomainRules,
+  'iosDnsMatchDomains': instance.iosDnsMatchDomains,
   'accessControlProps': instance.accessControlProps,
+};
+
+const _$OnDemandInterfaceActionEnumMap = {
+  OnDemandInterfaceAction.off: 'off',
+  OnDemandInterfaceAction.connect: 'connect',
+  OnDemandInterfaceAction.disconnect: 'disconnect',
 };
 
 _AuthenticationProps _$AuthenticationPropsFromJson(Map<String, dynamic> json) =>
@@ -322,15 +547,12 @@ _ProxiesStyleProps _$ProxiesStylePropsFromJson(Map<String, dynamic> json) =>
           $enumDecodeNullable(_$ProxiesLayoutEnumMap, json['layout']) ??
           ProxiesLayout.standard,
       iconStyle: json['iconStyle'] == null
-          ? ProxiesIconStyle.plain
+          ? ProxiesIconStyle.filled
           : proxiesIconStyleSafeFromJson(json['iconStyle']),
       cardType: json['cardType'] == null
-          ? ProxyCardType.compact
+          ? ProxyCardType.standard
           : proxyCardTypeSafeFromJson(json['cardType']),
       hideTimeoutProxies: json['hideTimeoutProxies'] as bool? ?? false,
-      styleVersion:
-          (json['styleVersion'] as num?)?.toInt() ??
-          _proxiesStyleMigrationVersion,
     );
 
 Map<String, dynamic> _$ProxiesStylePropsToJson(_ProxiesStyleProps instance) =>
@@ -341,7 +563,6 @@ Map<String, dynamic> _$ProxiesStylePropsToJson(_ProxiesStyleProps instance) =>
       'iconStyle': _$ProxiesIconStyleEnumMap[instance.iconStyle]!,
       'cardType': _$ProxyCardTypeEnumMap[instance.cardType]!,
       'hideTimeoutProxies': instance.hideTimeoutProxies,
-      'styleVersion': instance.styleVersion,
     };
 
 const _$ProxiesTypeEnumMap = {
@@ -400,6 +621,7 @@ _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
       ColorStyle.vivid,
   pureBlack: json['pureBlack'] as bool? ?? false,
   sidebarBlur: json['sidebarBlur'] as bool? ?? false,
+  filledPrefixIcons: json['filledPrefixIcons'] as bool? ?? false,
   liquidGlass:
       $enumDecodeNullable(
         _$LiquidGlassModeEnumMap,
@@ -410,6 +632,10 @@ _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
       ? const TextScale()
       : TextScale.fromJson(json['textScale'] as Map<String, dynamic>),
   fontFamily: json['systemFontFamily'] as String?,
+  envWatermark: json['envWatermark'] as bool? ?? true,
+  envWatermarkFollowTheme: json['envWatermarkFollowTheme'] as bool? ?? true,
+  envWatermarkColor: (json['envWatermarkColor'] as num?)?.toInt(),
+  appIconFollowAppearance: json['appIconFollowAppearance'] as bool? ?? false,
 );
 
 Map<String, dynamic> _$ThemePropsToJson(_ThemeProps instance) =>
@@ -420,9 +646,14 @@ Map<String, dynamic> _$ThemePropsToJson(_ThemeProps instance) =>
       'colorStyle': _$ColorStyleEnumMap[instance.colorStyle]!,
       'pureBlack': instance.pureBlack,
       'sidebarBlur': instance.sidebarBlur,
+      'filledPrefixIcons': instance.filledPrefixIcons,
       'liquidGlass': _$LiquidGlassModeEnumMap[instance.liquidGlass]!,
       'textScale': instance.textScale,
       'systemFontFamily': instance.fontFamily,
+      'envWatermark': instance.envWatermark,
+      'envWatermarkFollowTheme': instance.envWatermarkFollowTheme,
+      'envWatermarkColor': instance.envWatermarkColor,
+      'appIconFollowAppearance': instance.appIconFollowAppearance,
     };
 
 const _$ThemeModeEnumMap = {
@@ -443,6 +674,50 @@ const _$LiquidGlassModeEnumMap = {
   LiquidGlassMode.standard: 'standard',
   LiquidGlassMode.ultra: 'ultra',
 };
+
+_TailscaleInbound _$TailscaleInboundFromJson(Map<String, dynamic> json) =>
+    _TailscaleInbound(
+      tcp:
+          (json['tcp'] as List<dynamic>?)
+              ?.map((e) => (e as num).toInt())
+              .toList() ??
+          const [],
+      udp:
+          (json['udp'] as List<dynamic>?)
+              ?.map((e) => (e as num).toInt())
+              .toList() ??
+          const [],
+    );
+
+Map<String, dynamic> _$TailscaleInboundToJson(_TailscaleInbound instance) =>
+    <String, dynamic>{'tcp': instance.tcp, 'udp': instance.udp};
+
+_Tailscale _$TailscaleFromJson(Map<String, dynamic> json) => _Tailscale(
+  enable: json['enable'] as bool? ?? false,
+  hostname: json['hostname'] as String? ?? '',
+  authKey: json['authKey'] as String? ?? '',
+  controlUrl: json['controlUrl'] as String? ?? '',
+  ephemeral: json['ephemeral'] as bool? ?? false,
+  acceptRoutes: json['acceptRoutes'] as bool? ?? false,
+  exitNode: json['exitNode'] as String? ?? '',
+  exitNodeAllowLanAccess: json['exitNodeAllowLanAccess'] as bool? ?? false,
+  inbound: json['inbound'] == null
+      ? const TailscaleInbound()
+      : TailscaleInbound.fromJson(json['inbound'] as Map<String, dynamic>),
+);
+
+Map<String, dynamic> _$TailscaleToJson(_Tailscale instance) =>
+    <String, dynamic>{
+      'enable': instance.enable,
+      'hostname': instance.hostname,
+      'authKey': instance.authKey,
+      'controlUrl': instance.controlUrl,
+      'ephemeral': instance.ephemeral,
+      'acceptRoutes': instance.acceptRoutes,
+      'exitNode': instance.exitNode,
+      'exitNodeAllowLanAccess': instance.exitNodeAllowLanAccess,
+      'inbound': instance.inbound,
+    };
 
 _Config _$ConfigFromJson(Map<String, dynamic> json) => _Config(
   currentProfileId: (json['currentProfileId'] as num?)?.toInt(),
@@ -486,11 +761,9 @@ _Config _$ConfigFromJson(Map<String, dynamic> json) => _Config(
           ?.map((e) => e as String)
           .toList() ??
       const [],
-  directSSIDs:
-      (json['directSSIDs'] as List<dynamic>?)
-          ?.map((e) => e as String)
-          .toList() ??
-      const [],
+  tailscale: json['tailscale'] == null
+      ? defaultTailscale
+      : Tailscale.fromJson(json['tailscale'] as Map<String, dynamic>),
 );
 
 Map<String, dynamic> _$ConfigToJson(_Config instance) => <String, dynamic>{
@@ -505,5 +778,5 @@ Map<String, dynamic> _$ConfigToJson(_Config instance) => <String, dynamic>{
   'windowGeometry': instance.windowProps,
   'patchClashConfig': instance.patchClashConfig,
   'excludeSSIDs': instance.excludeSSIDs,
-  'directSSIDs': instance.directSSIDs,
+  'tailscale': instance.tailscale,
 };

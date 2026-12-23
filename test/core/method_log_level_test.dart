@@ -1,13 +1,18 @@
 import 'dart:async';
 
-import 'package:fl_clash/core/method.dart';
+import 'package:fl_clash/core/api/errors.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('coreFailureLogLevel', () {
     test('silences failures caused by an unavailable Core', () {
-      for (final code in ['transport_disconnected', 'transport_error']) {
+      for (final code in [
+        'transport_disconnected',
+        'transport_error',
+        'core_unavailable',
+        'cancelled',
+      ]) {
         expect(
           coreFailureLogLevel(CoreMethodException(code: code, message: code)),
           LogLevel.debug,
@@ -16,6 +21,10 @@ void main() {
       }
       expect(
         coreFailureLogLevel(TimeoutException('Core method timed out')),
+        LogLevel.debug,
+      );
+      expect(
+        coreFailureLogLevel(const CoreNotRunningException()),
         LogLevel.debug,
       );
     });
@@ -36,6 +45,18 @@ void main() {
             code: 'empty_result',
             message: 'Core returned an empty config result',
           ),
+        ),
+        LogLevel.warning,
+      );
+    });
+
+    test('keeps a rejected call visible', () {
+      expect(
+        coreFailureLogLevel(
+          CoreMethodException.fromError({
+            'message': 'bad',
+            'data': {'kind': 'rejected', 'reason': 'invalid_config'},
+          }),
         ),
         LogLevel.warning,
       );
@@ -64,15 +85,31 @@ void main() {
         isFalse,
       );
     });
+
+    test('reads a rejection by its reason and keeps its kind', () {
+      final error = CoreMethodException.fromError({
+        'message': 'bad',
+        'data': {'kind': 'rejected', 'reason': 'invalid_config'},
+      });
+
+      expect(error.code, 'invalid_config');
+      expect(error.kind, 'rejected');
+    });
   });
 
   group('isUnansweredCoreError', () {
+    test('is true for a Core that never answered', () {
+      expect(isUnansweredCoreError(TimeoutException('late')), isTrue);
+      expect(
+        isUnansweredCoreError(
+          const CoreMethodException(code: 'core_unavailable', message: ''),
+        ),
+        isTrue,
+      );
+    });
+
     test('is true for a call the transport dropped before an answer', () {
-      for (final code in [
-        'transport_disconnected',
-        'transport_error',
-        'empty_response',
-      ]) {
+      for (final code in ['transport_disconnected', 'transport_error']) {
         expect(
           isUnansweredCoreError(CoreMethodException(code: code, message: '')),
           isTrue,
@@ -84,10 +121,12 @@ void main() {
     test('is false for a Core that answered with an error', () {
       expect(
         isUnansweredCoreError(
-          const CoreMethodException(code: 'core_error', message: ''),
+          const CoreMethodException(code: 'rejected', message: ''),
         ),
         isFalse,
       );
+      expect(isUnansweredCoreError(StateError('boom')), isFalse);
+      expect(isUnansweredCoreError(null), isFalse);
     });
   });
 }

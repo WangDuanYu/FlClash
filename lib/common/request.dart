@@ -5,12 +5,17 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
-import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/app_update.dart';
+import 'package:fl_clash/common/constant.dart';
+import 'package:fl_clash/common/exception.dart';
+import 'package:fl_clash/common/headers.dart';
+import 'package:fl_clash/common/print.dart';
 import 'package:fl_clash/common/release_asset.dart';
 import 'package:fl_clash/common/release_version.dart';
+import 'package:fl_clash/common/string.dart';
+import 'package:fl_clash/common/system.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/plugins/app.dart';
-import 'package:fl_clash/state.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' show join;
 
@@ -25,44 +30,41 @@ class Request {
   /// off, because what it fetches is installed, on Windows as administrator.
   @visibleForTesting
   late final Dio releaseDio;
-  String? userAgent;
 
-  ProviderReader? _read;
+  String Function(Uri uri)? _proxyFor;
+  String Function()? _userAgent;
 
-  void attach(ProviderReader read) {
-    _read = read;
+  void attach({
+    required String Function(Uri uri) proxyFor,
+    required String Function() userAgent,
+  }) {
+    _proxyFor = proxyFor;
+    _userAgent = userAgent;
   }
 
   Request() {
     dio = Dio(BaseOptions(headers: {'User-Agent': browserUa}));
+    dio.httpClientAdapter = _OverridesAwareAdapter(_verifyingClient);
     _clashDio = Dio();
-    _clashDio.httpClientAdapter = IOHttpClientAdapter(
-      createHttpClient: () {
-        final client = HttpClient();
-        client.findProxy = (Uri uri) {
-          client.userAgent = globalState.ua;
-          return _findProxy(uri);
-        };
-        return client;
-      },
-    );
+    _clashDio.httpClientAdapter = _OverridesAwareAdapter(() {
+      final client = HttpClient();
+      client.findProxy = (Uri uri) {
+        if (_userAgent case final userAgent?) {
+          client.userAgent = userAgent();
+        }
+        return _findProxy(uri);
+      };
+      return client;
+    });
     releaseDio = Dio(BaseOptions(headers: {'User-Agent': browserUa}));
-    releaseDio.httpClientAdapter = IOHttpClientAdapter(
-      createHttpClient: () {
-        return HttpClient()
-          ..badCertificateCallback = ((_, _, _) => false)
-          ..findProxy = _findProxy;
-      },
-    );
+    releaseDio.httpClientAdapter = _OverridesAwareAdapter(_verifyingClient);
   }
 
-  String _findProxy(Uri uri) {
-    final read = _read;
-    if (read == null) {
-      return 'DIRECT';
-    }
-    return FlClashHttpOverrides.findProxyForReader(read, uri);
-  }
+  HttpClient _verifyingClient() => HttpClient()
+    ..badCertificateCallback = ((_, _, _) => false)
+    ..findProxy = _findProxy;
+
+  String _findProxy(Uri uri) => _proxyFor?.call(uri) ?? 'DIRECT';
 
   Future<Response<T>> _download<T>(String url, ResponseType responseType) {
     final target = downloadTarget(url);
@@ -72,6 +74,12 @@ class Request {
           target.uri,
           options: Options(responseType: responseType, headers: target.headers),
           cancelToken: cancelToken,
+          onReceiveProgress: (received, total) {
+            if (received > maxSubscriptionDownloadBytes ||
+                total > maxSubscriptionDownloadBytes) {
+              cancelToken.cancel('response exceeds download size limit');
+            }
+          },
         )
         .timeout(
           downloadTimeoutDuration,
@@ -85,17 +93,8 @@ class Request {
         );
   }
 
-  Future<Response<Uint8List>> getFileResponseForUrl(String url) async {
-    try {
-      return await _download<Uint8List>(url, ResponseType.bytes);
-    } catch (e) {
-      commonPrint.log(
-        'getFileResponseForUrl error ${compactError(e)}',
-        logLevel: LogLevel.warning,
-      );
-      rethrow;
-    }
-  }
+  Future<Response<Uint8List>> getFileResponseForUrl(String url) async =>
+      _download<Uint8List>(url, ResponseType.bytes);
 
   Future<Response<String>> getTextResponseForUrl(String url) async {
     try {
@@ -110,11 +109,93 @@ class Request {
   }
 
   /// Null when this build is current; throws when GitHub cannot be asked.
-  Future<Map<String, dynamic>?> checkForUpdate(UpdateChannel channel) async {
+  Future<Map<String, dynamic>?> checkForUpdate(
+    UpdateChannel channel, {
+    required String installedVersion,
+    int installedBuild = 0,
+  }) async {
+    if (system.isIOS) {
+      return _checkForIosUpdate(
+        channel,
+        installedVersion: installedVersion,
+        installedBuild: installedBuild,
+      );
+    }
     final release = await newestRelease(channel);
     final remote = ReleaseVersion.tryParse(release['tag_name'] as String);
-    final installed = installedReleaseVersion(globalState.packageInfo.version);
+    final installed = installedReleaseVersion(installedVersion);
     return remote != null && remote > installed ? release : null;
+  }
+
+  /// iOS updates come from the fork's own releases: the stable channel is
+  /// the formal `v<version>-ios` tag, the prerelease channel the
+  /// `v<version>-ios.preview` tag whose assets each preview build
+  /// replaces. Same-version builds are told apart by the build number in
+  /// the release body.
+  Future<Map<String, dynamic>?> _checkForIosUpdate(
+    UpdateChannel channel, {
+    required String installedVersion,
+    required int installedBuild,
+  }) async {
+    final release = await newestIosRelease(channel);
+    final remote = ReleaseVersion.tryParse(
+      'v${release['_ios_version'] as String}',
+    );
+    final installed = ReleaseVersion.tryParse(installedVersion);
+    if (remote == null || installed == null) return null;
+    final remoteBuild = release['_ios_build'] as int? ?? 0;
+    final newer =
+        remote.comparePrecedence(installed) > 0 ||
+        (remote.comparePrecedence(installed) == 0 &&
+            remoteBuild > installedBuild);
+    return newer ? release : null;
+  }
+
+  /// The newest iOS release on [channel] that carries the IPA,
+  /// annotated with `_ios_version` and `_ios_build`.
+  Future<Map<String, dynamic>> newestIosRelease(UpdateChannel channel) async {
+    final preview = channel == UpdateChannel.pre;
+    final response = await dio.get<List<dynamic>>(
+      'https://api.github.com/repos/$iosUpdateRepository/releases',
+      queryParameters: {'per_page': _releasesPerPage},
+      options: Options(responseType: ResponseType.json),
+    );
+    final candidates = <Map<String, dynamic>>[];
+    for (final entry in response.data!) {
+      if (entry case {
+        'draft': false,
+        'tag_name': final String tag,
+        'assets': final List<dynamic> assets,
+      }) {
+        final version = iosReleaseVersionOfTag(tag, preview: preview);
+        if (version == null) continue;
+        final names = {
+          for (final asset in assets)
+            if (asset is Map) asset['name'],
+        };
+        if (!names.contains(iosUpdateAssetName)) {
+          continue;
+        }
+        candidates.add({
+          ...(entry as Map<String, dynamic>),
+          '_ios_version': version,
+          '_ios_build': iosReleaseBuildOfBody(entry['body'] as String?),
+        });
+      }
+    }
+    if (candidates.isEmpty) {
+      throw const FormatException('No iOS release in the list');
+    }
+    candidates.sort((a, b) {
+      final byVersion = ReleaseVersion.tryParse(
+        'v${b['_ios_version']}',
+      )!.comparePrecedence(ReleaseVersion.tryParse('v${a['_ios_version']}')!);
+      if (byVersion != 0) return byVersion;
+      final byBuild = (b['_ios_build'] as int).compareTo(a['_ios_build'] as int);
+      if (byBuild != 0) return byBuild;
+      return '${b['published_at']}'.compareTo('${a['published_at']}');
+    });
+    return candidates.first;
   }
 
   Future<Map<String, dynamic>> newestRelease(UpdateChannel channel) {
@@ -152,7 +233,7 @@ class Request {
           break;
         }
       }
-      throw FormatException('No ${appReleaseLine.name} release in the list');
+      throw const FormatException('No release in the list');
     } on DioException catch (error) {
       commonPrint.log(
         'release list API failed: ${compactError(error)}',
@@ -166,11 +247,11 @@ class Request {
     for (final tag in _candidates(releaseTagsOfFeed(response.data ?? ''))) {
       if (await _hasChecksums(tag)) return {'tag_name': tag};
     }
-    throw FormatException('No ${appReleaseLine.name} release in the feed');
+    throw const FormatException('No release in the feed');
   }
 
   Iterable<String> _candidates(Iterable<String> tags) =>
-      releaseTagsNewestFirst(tags, appReleaseLine).where(namesReleaseFiles);
+      releaseTagsNewestFirst(tags).where(namesReleaseFiles);
 
   bool _namesChecksums(List<dynamic> assets, String tag) {
     final name = updateChecksumsName(tag);
@@ -215,7 +296,7 @@ class Request {
         validateStatus: (status) => status != null && status < 400,
       ),
     );
-    final location = response.headers.value(HttpHeaders.locationHeader);
+    final location = response.headers.firstValue(HttpHeaders.locationHeader);
     final segments = Uri.tryParse(location ?? '')?.pathSegments ?? const [];
     final tagIndex = segments.indexOf('tag') + 1;
     if (tagIndex == 0 || tagIndex >= segments.length) {
@@ -228,24 +309,31 @@ class Request {
     required String tag,
     required String name,
     required String directory,
+    String repo = repository,
     ProgressCallback? onReceiveProgress,
     CancelToken? cancelToken,
   }) async {
     final checksums = updateChecksumsName(tag);
-    final sums = await _releaseFile(
-      checksums,
-      () => releaseDio.getUri<String>(
-        releaseAssetUri(tag, checksums),
-        options: Options(responseType: ResponseType.plain),
-        cancelToken: cancelToken,
-      ),
-    );
-    final expected = releaseChecksum(sums.data ?? '', name);
-    if (expected == null) {
-      throw ReleaseFileMissingException(name);
+    String? expected;
+    try {
+      final sums = await _releaseFile(
+        checksums,
+        () => releaseDio.getUri<String>(
+          releaseAssetUri(tag, checksums, repo: repo),
+          options: Options(responseType: ResponseType.plain),
+          cancelToken: cancelToken,
+        ),
+      );
+      expected = releaseChecksum(sums.data ?? '', name);
+      if (expected == null) {
+        throw ReleaseFileMissingException(name);
+      }
+    } on ReleaseFileMissingException catch (error) {
+      // iOS 发布只带 IPA、没有校验文件时直接下载，不做哈希校验。
+      if (error.name != checksums) rethrow;
     }
     final path = join(directory, name);
-    final uri = releaseAssetUri(tag, name);
+    final uri = releaseAssetUri(tag, name, repo: repo);
     await _releaseFile(name, () async {
       if (app case final android?) {
         await android.downloadFile(
@@ -264,7 +352,7 @@ class Request {
         );
       }
     });
-    if (await fileSha256(path) != expected) {
+    if (expected != null && await fileSha256(path) != expected) {
       throw ReleaseNotVerifiedException(name);
     }
     return path;
@@ -290,6 +378,47 @@ Future<T> _releaseFile<T>(String name, Future<T> Function() fetch) async {
 
 final request = Request();
 
+class _OverridesAwareAdapter implements HttpClientAdapter {
+  _OverridesAwareAdapter([this._createHttpClient]);
+
+  final HttpClient Function()? _createHttpClient;
+  HttpOverrides? _overrides;
+  IOHttpClientAdapter? _inner;
+  var _closed = false;
+
+  IOHttpClientAdapter _adapter() {
+    final current = HttpOverrides.current;
+    final existing = _inner;
+    if (existing != null && identical(_overrides, current)) {
+      return existing;
+    }
+    existing?.close();
+    _overrides = current;
+    return _inner = IOHttpClientAdapter(createHttpClient: _createHttpClient);
+  }
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) {
+    if (_closed) {
+      throw StateError(
+        "Can't establish connection after the adapter was closed.",
+      );
+    }
+    return _adapter().fetch(options, requestStream, cancelFuture);
+  }
+
+  @override
+  void close({bool force = false}) {
+    _closed = true;
+    _inner?.close(force: force);
+    _inner = null;
+  }
+}
+
 final _feedLink = RegExp(r'<link\b[^>]*\bhref="([^"]+)"');
 
 @visibleForTesting
@@ -303,6 +432,32 @@ Iterable<String> releaseTagsOfFeed(String feed) sync* {
   }
 }
 
+const maxSubscriptionDownloadBytes = 128 * 1024 * 1024;
+
+final class _DecompressionOverflow implements Exception {
+  const _DecompressionOverflow();
+}
+
+final class _BoundedBytesSink implements Sink<List<int>> {
+  _BoundedBytesSink(this.maxBytes);
+
+  final int maxBytes;
+  final BytesBuilder _builder = BytesBuilder(copy: false);
+
+  Uint8List takeBytes() => _builder.takeBytes();
+
+  @override
+  void add(List<int> data) {
+    if (_builder.length + data.length > maxBytes) {
+      throw const _DecompressionOverflow();
+    }
+    _builder.add(data);
+  }
+
+  @override
+  void close() {}
+}
+
 /// Some subscription servers send a gzip or zlib body without saying so in
 /// Content-Encoding, which is the only signal dart:io decompresses on.
 Uint8List decompressUnlabeled(Uint8List bytes) {
@@ -314,8 +469,14 @@ Uint8List decompressUnlabeled(Uint8List bytes) {
   if (codec == null) {
     return bytes;
   }
+  final sink = _BoundedBytesSink(maxSubscriptionDownloadBytes);
   try {
-    return Uint8List.fromList(codec.decode(bytes));
+    codec.decoder.startChunkedConversion(sink)
+      ..add(bytes)
+      ..close();
+    return sink.takeBytes();
+  } on _DecompressionOverflow {
+    throw const FormatException('Decompressed payload is too large');
   } on FormatException {
     return bytes;
   }
@@ -338,26 +499,38 @@ Uint8List decompressUnlabeled(Uint8List bytes) {
   );
 }
 
-String _decodeUserInfo(String value) {
+/// A stray `%` throws [ArgumentError]; a valid escape of bytes that are not
+/// UTF-8, such as `%FF`, throws [FormatException].
+String? _tryDecodeComponent(String value) {
   try {
     return Uri.decodeComponent(value);
   } on ArgumentError {
-    return value;
+    return null;
+  } on FormatException {
+    return null;
   }
 }
 
+String _decodeUserInfo(String value) => _tryDecodeComponent(value) ?? value;
+
 String? getFileNameForDisposition(String? disposition) {
   if (disposition == null) return null;
-  final parseValue = HeaderValue.parse(disposition);
-  final parameters = parseValue.parameters;
+  final Map<String, String?> parameters;
+  try {
+    parameters = HeaderValue.parse(disposition).parameters;
+  } on HttpException {
+    return null;
+  }
   final fileNamePointKey = parameters.keys.firstWhere(
     (key) => key == 'filename*',
     orElse: () => '',
   );
   if (fileNamePointKey.isNotEmpty) {
     final res = parameters[fileNamePointKey]?.split("''") ?? [];
-    if (res.length >= 2) {
-      return Uri.decodeComponent(res[1]);
+    // RFC 6266 §3: a field that does not decode is ignored.
+    final decoded = res.length >= 2 ? _tryDecodeComponent(res[1]) : null;
+    if (decoded != null) {
+      return decoded;
     }
   }
   final fileNameKey = parameters.keys.firstWhere(

@@ -6,7 +6,7 @@ import 'package:flutter/widgets.dart';
 
 extension DashboardWidgetView on DashboardWidget {
   Widget get card => switch (this) {
-    DashboardWidget.currentOutbound => const CurrentOutboundCard(),
+    DashboardWidget.currentOutbound => const StatusCard(),
     DashboardWidget.networkSpeed => const NetworkSpeedCard(),
     DashboardWidget.outboundMode => const OutboundModeCard(),
     DashboardWidget.vpnButton => const VpnCard(),
@@ -17,8 +17,7 @@ extension DashboardWidgetView on DashboardWidget {
     DashboardWidget.connectionStats => const ConnectionStatsCard(),
     DashboardWidget.intranetIp => const IntranetIpCard(),
     DashboardWidget.memoryInfo => const MemoryInfo(),
-    DashboardWidget.zashboard => const ZashboardCard(),
-    DashboardWidget.trafficStatistics => const TrafficStatisticsCard(),
+    DashboardWidget.usageToday => const UsageTodayCard(),
   };
 
   Glyph get glyph => switch (this) {
@@ -33,8 +32,7 @@ extension DashboardWidgetView on DashboardWidget {
     DashboardWidget.connectionStats => AppGlyphs.connections,
     DashboardWidget.intranetIp => AppGlyphs.devices,
     DashboardWidget.memoryInfo => AppGlyphs.memory,
-    DashboardWidget.zashboard => AppGlyphs.dashboard,
-    DashboardWidget.trafficStatistics => AppGlyphs.dataUsage,
+    DashboardWidget.usageToday => AppGlyphs.dataUsage,
   };
 
   String label(BuildContext context) {
@@ -51,8 +49,7 @@ extension DashboardWidgetView on DashboardWidget {
       DashboardWidget.connectionStats => appLocalizations.connectionStats,
       DashboardWidget.intranetIp => appLocalizations.intranetIP,
       DashboardWidget.memoryInfo => appLocalizations.memoryInfo,
-      DashboardWidget.zashboard => 'Zashboard',
-      DashboardWidget.trafficStatistics => appLocalizations.trafficStatistics,
+      DashboardWidget.usageToday => appLocalizations.trafficUsage,
     };
   }
 
@@ -62,8 +59,6 @@ extension DashboardWidgetView on DashboardWidget {
       DashboardWidget.currentOutbound => appLocalizations.currentOutboundDesc,
       DashboardWidget.connectionStats => appLocalizations.connectionStatsDesc,
       DashboardWidget.memoryInfo => appLocalizations.memoryInfoDesc,
-      DashboardWidget.trafficStatistics =>
-        appLocalizations.trafficStatisticsDesc,
       _ => null,
     };
   }

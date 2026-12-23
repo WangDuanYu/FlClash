@@ -1,11 +1,9 @@
 import 'package:collection/collection.dart';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/models/models.dart';
-import 'package:fl_clash/providers/mitm.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'tracker_app_well.dart';
 import 'tracker_clock.dart';
@@ -17,7 +15,6 @@ List<PopupMenuItem> trackerInfoMenuItems(
   BuildContext context,
   TrackerInfo trackerInfo, {
   ValueChanged<TrackerInfo>? onClose,
-  bool decrypted = false,
 }) {
   final appLocalizations = context.appLocalizations;
   final metadata = trackerInfo.metadata;
@@ -67,7 +64,7 @@ List<PopupMenuItem> trackerInfoMenuItems(
             : null,
         onPressed: () => hideHost(trackerInfo),
       ),
-    if (decrypted)
+    if (metadata.mitm)
       PopupMenuItem(
         glyph: AppGlyphs.eye,
         label: appLocalizations.viewHttp,
@@ -82,7 +79,7 @@ List<PopupMenuItem> trackerInfoMenuItems(
   ];
 }
 
-class TrackerInfoItem extends ConsumerWidget {
+class TrackerInfoItem extends StatelessWidget {
   final TrackerInfo trackerInfo;
   final ValueChanged<TrackerInfo>? onClose;
   final String detailTitle;
@@ -101,32 +98,18 @@ class TrackerInfoItem extends ConsumerWidget {
   });
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    // The core never reports the MITM flag on a connection, so the marker
-    // also consults the hosts with recorded decrypted exchanges.
-    final decrypted =
-        trackerInfo.metadata.mitm ||
-        (ref
-                .watch(mitmDecryptedHostsProvider)
-                .value
-                ?.contains(normalizeMitmHost(trackerInfo.metadata.host)) ??
-            false);
+  Widget build(BuildContext context) {
     final selection = TrackerSelection.maybeOf(context);
     if (selection == null) {
-      return _buildRow(context, selected: false, decrypted: decrypted);
+      return _buildRow(context, selected: false);
     }
     return TrackerSelected(
       id: trackerInfo.id,
-      builder: (context, selected) =>
-          _buildRow(context, selected: selected, decrypted: decrypted),
+      builder: (context, selected) => _buildRow(context, selected: selected),
     );
   }
 
-  Widget _buildRow(
-    BuildContext context, {
-    required bool selected,
-    required bool decrypted,
-  }) {
+  Widget _buildRow(BuildContext context, {required bool selected}) {
     final colorScheme = context.colorScheme;
     final metadata = trackerInfo.metadata;
     final secondary = colorScheme.onSurfaceVariant;
@@ -152,10 +135,7 @@ class TrackerInfoItem extends ConsumerWidget {
             .copyWith(color: secondary),
         child: failure != null
             ? RecordLabelLine(
-                labels: [
-                  ...trackerLabels(context, trackerInfo),
-                  if (decrypted) const RecordLabel(label: 'MITM'),
-                ],
+                labels: trackerLabels(context, trackerInfo),
                 underTitle: true,
               )
             : TrackerLifetime(
@@ -168,7 +148,6 @@ class TrackerInfoItem extends ConsumerWidget {
                       RecordLabel(label: node),
                     RecordLabel(label: lifetime),
                     ...trackerLabels(context, trackerInfo, failure: false),
-                    if (decrypted) const RecordLabel(label: 'MITM'),
                   ],
                 ),
               ),
@@ -194,7 +173,6 @@ class TrackerInfoItem extends ConsumerWidget {
         context,
         latest?.call() ?? trackerInfo,
         onClose: onClose,
-        decrypted: decrypted,
       ),
       child: selected ? RecordSelectedRow(child: row) : row,
     );
@@ -210,7 +188,7 @@ class TrackerTraffic extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = context.colorScheme;
     final secondary = colorScheme.onSurfaceVariant;
-    final total = (trackerInfo.upload + trackerInfo.download).traffic.show;
+    final total = trackerTotalText(trackerInfo);
     final active = trackerInfo.isActive;
     return PlainTextLines(spacing: 2, [
       (

@@ -1,30 +1,31 @@
-import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/core/controller.dart';
-import 'package:fl_clash/core/external_controller.dart';
-import 'package:fl_clash/providers/config.dart';
+import 'package:fl_clash/core/core.dart';
+import 'package:fl_clash/providers/action.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 part 'generated/core.g.dart';
 
-/// Whether the 9090 controller is expected to answer. On iOS it lives in
-/// the extension core and only listens while the tunnel runs; everywhere
-/// else the local core answers it.
-bool externalControllerUp({required bool tunnelUp}) =>
-    !system.isIOS || tunnelUp;
+@Riverpod(keepAlive: true)
+CoreController coreHandler(Ref ref) =>
+    coreController
+      ..helperDemand = () =>
+          ref.read(setupActionProvider.notifier).helperDemand();
+
+/// Whether the Core is a desktop process this app spawns, rather than the
+/// platform service's Core on Android and iOS.
+@Riverpod(keepAlive: true)
+bool separateCore(Ref ref) => coreLib == null;
+
+/// Kept apart from the state it feeds: the Core's stream moves it, and the
+/// pages that show connections read it on their own cadence.
+@Riverpod(keepAlive: true)
+ConnectionBook connectionBook(Ref ref) => ConnectionBook();
 
 @Riverpod(keepAlive: true)
-CoreController coreHandler(Ref ref) => coreController;
+CoreStateSync coreStateSync(Ref ref) => CoreStateSync();
 
 @Riverpod(keepAlive: true)
-ExternalControllerClient externalControllerClient(Ref ref) {
-  final patch = ref.watch(patchClashConfigProvider);
-  final address = patch.externalController.value;
-  final client = ExternalControllerClient(
-    baseUri: Uri.parse(
-      'http://${address.isEmpty ? '127.0.0.1:9090' : address}',
-    ),
-    secret: patch.secret,
-  );
-  ref.onDispose(client.close);
-  return client;
+ProxyWorker proxyWorker(Ref ref) {
+  final worker = ProxyWorker();
+  ref.onDispose(worker.close);
+  return worker;
 }

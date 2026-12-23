@@ -5,11 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  late AppLocalizations l10n;
-
-  setUpAll(() async {
-    l10n = await AppLocalizations.load(const Locale('en'));
-  });
+  final l10n = lookupAppLocalizations(const Locale('en'));
 
   MitmExchangeSummary exchange({
     List<String> actionKinds = const [],

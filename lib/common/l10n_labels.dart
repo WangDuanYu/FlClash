@@ -16,6 +16,7 @@ extension PageLabelL10n on PageLabel {
       PageLabel.requests => appLocalizations.requests,
       PageLabel.resources => appLocalizations.resources,
       PageLabel.dns => appLocalizations.dnsQueries,
+      PageLabel.usage => appLocalizations.trafficUsage,
     };
   }
 }
@@ -28,6 +29,41 @@ extension UpdateChannelL10n on UpdateChannel {
       UpdateChannel.pre => appLocalizations.updateChannelPre,
     };
   }
+}
+
+/// Date-stamped build numbers (`2026122129`) read as their tail (`2129`).
+String shortBuildNumber(int build) =>
+    build > 9999 ? '${build % 10000}'.padLeft(4, '0') : '$build';
+
+/// A release named for people (`预览版 0.9.7 · 构建 2129`), not by its tag.
+String updateReleaseLabel({
+  required UpdateChannel channel,
+  required String version,
+  int build = 0,
+}) {
+  final appLocalizations = currentAppLocalizations;
+  return switch ((channel, build > 0)) {
+    (UpdateChannel.pre, true) => appLocalizations.updateReleasePreview(
+      version,
+      shortBuildNumber(build),
+    ),
+    (UpdateChannel.pre, false) => appLocalizations.updateReleasePreviewNoBuild(
+      version,
+    ),
+    (UpdateChannel.stable, true) => appLocalizations.updateReleaseStable(
+      version,
+      shortBuildNumber(build),
+    ),
+    (UpdateChannel.stable, false) =>
+      appLocalizations.updateReleaseStableNoBuild(version),
+  };
+}
+
+String updateCurrentVersionLabel({required String version, int build = 0}) {
+  final appLocalizations = currentAppLocalizations;
+  return build > 0
+      ? appLocalizations.updateCurrentVersion(version, shortBuildNumber(build))
+      : appLocalizations.updateCurrentVersionNoBuild(version);
 }
 
 extension DnsQueryInitiatorL10n on DnsQueryInitiator {
@@ -61,18 +97,6 @@ extension ProxiesTypeL10n on ProxiesType {
       ProxiesType.tab => appLocalizations.tab,
       ProxiesType.list => appLocalizations.list,
       ProxiesType.icons => appLocalizations.icons,
-    };
-  }
-}
-
-extension ProxyFolderL10n on ProxyFolder {
-  String get label {
-    final appLocalizations = currentAppLocalizations;
-    return switch (this) {
-      ProxyFolder.all => appLocalizations.proxyFolderAll,
-      ProxyFolder.strategy => appLocalizations.proxyFolderStrategy,
-      ProxyFolder.nodes => appLocalizations.proxyFolderNodes,
-      ProxyFolder.leafNodes => appLocalizations.proxyFolderLeafNodes,
     };
   }
 }
@@ -117,6 +141,9 @@ extension MitmListL10n on MitmList {
       MitmList.headerRewrite => appLocalizations.headerRewrite,
       MitmList.bodyRewrite => appLocalizations.bodyRewrite,
       MitmList.mapLocal => appLocalizations.mapLocal,
+      MitmList.requestBodyMock => appLocalizations.requestBodyMock,
+      MitmList.clientSourceAddress => appLocalizations.clientSourceAddress,
+      MitmList.skipVerifyHostname => appLocalizations.skipVerifyHostname,
       MitmList.script => appLocalizations.script,
     };
   }
@@ -154,7 +181,7 @@ extension LocaleL10n on Locale {
       'ja' => appLocalizations.ja,
       'ko' => appLocalizations.ko,
       'ru' => appLocalizations.ru,
-      'zh_CN' => appLocalizations.zhCN,
+      'zh' => appLocalizations.zhCN,
       final code => code,
     };
   }
@@ -209,13 +236,53 @@ extension RecordFacetKindL10n on RecordFacetKind {
   }
 }
 
-extension ServiceStartFailureL10n on ServiceStartFailure {
+extension ServiceFailureL10n on ServiceFailure {
   String get label {
     final appLocalizations = currentAppLocalizations;
     return switch (this) {
-      ServiceStartFailure.vpnPermission =>
-        appLocalizations.vpnPermissionNotGranted,
-      ServiceStartFailure.service => appLocalizations.vpnServiceStartFailed,
+      ServiceFailure.vpnPermission => appLocalizations.vpnPermissionNotGranted,
+      ServiceFailure.service => appLocalizations.vpnServiceStartFailed,
+      ServiceFailure.tun => appLocalizations.disconnected,
+    };
+  }
+}
+
+extension TailnetPhaseL10n on TailnetPhase {
+  String get label {
+    final appLocalizations = currentAppLocalizations;
+    return switch (this) {
+      TailnetPhase.off => appLocalizations.tailnetOff,
+      TailnetPhase.idle => appLocalizations.tailnetIdle,
+      TailnetPhase.connecting => appLocalizations.connecting,
+      TailnetPhase.suspended => appLocalizations.suspended,
+      TailnetPhase.needsLogin => appLocalizations.needsSignIn,
+      TailnetPhase.needsApproval => appLocalizations.needsApproval,
+      TailnetPhase.connected => appLocalizations.connected,
+      TailnetPhase.failed => appLocalizations.tailnetFailed,
+    };
+  }
+}
+
+extension OnDemandInterfaceActionL10n on OnDemandInterfaceAction {
+  String get label {
+    final appLocalizations = currentAppLocalizations;
+    return switch (this) {
+      OnDemandInterfaceAction.off => appLocalizations.onDemandActionOff,
+      OnDemandInterfaceAction.connect => appLocalizations.onDemandActionConnect,
+      OnDemandInterfaceAction.disconnect =>
+        appLocalizations.onDemandActionDisconnect,
+    };
+  }
+}
+
+extension OnDemandDomainActionL10n on OnDemandDomainAction {
+  String get label {
+    final appLocalizations = currentAppLocalizations;
+    return switch (this) {
+      OnDemandDomainAction.connectIfNeeded =>
+        appLocalizations.onDemandConnectIfNeeded,
+      OnDemandDomainAction.neverConnect =>
+        appLocalizations.onDemandNeverConnect,
     };
   }
 }

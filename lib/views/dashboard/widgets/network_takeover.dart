@@ -1,5 +1,4 @@
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/plugins/service.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/ui/ui.dart';
@@ -68,9 +67,7 @@ class _TakeoverRow extends ConsumerWidget {
     final title = _titleOf(context, kind);
     final value = systemProxy
         ? ref.watch(networkSettingProvider.select((state) => state.systemProxy))
-        : ref.watch(
-            patchClashConfigProvider.select((state) => state.tun.enable),
-          );
+        : ref.watch(patchClashConfigProvider.select((s) => s.tun.enable));
     final on = systemProxy
         ? appLocalizations.portValue(
             ref.watch(
@@ -82,9 +79,7 @@ class _TakeoverRow extends ConsumerWidget {
         ? ref
               .read(networkSettingProvider.notifier)
               .update((state) => state.copyWith(systemProxy: value))
-        : ref
-              .read(patchClashConfigProvider.notifier)
-              .update((state) => state.copyWith.tun(enable: value));
+        : ref.read(setupActionProvider.notifier).setTun(value);
     return DashboardSwitchRow(
       glyph: systemProxy ? AppGlyphs.shuffle : AppGlyphs.vpn,
       title: title,
@@ -193,32 +188,22 @@ class NetworkTakeoverTile extends StatelessWidget {
   }
 }
 
-void _setVpn(WidgetRef ref, bool value) => ref
-    .read(vpnSettingProvider.notifier)
-    .update((state) => state.copyWith(enable: value));
+/// On iOS this switch drives the tunnel alone; the status card's play
+/// button drives the in-app Core, so the two no longer share state.
+bool _vpnEnabled(WidgetRef ref) => system.isIOS
+    ? ref.watch(isStartProvider)
+    : ref.watch(vpnSettingProvider.select((state) => state.enable));
 
-/// On iOS the switch is only the setting; the subtitle reports the real
-/// tunnel state, so a failed start shows as unconnected instead of "enabled".
-String _vpnSubtitle(
-  BuildContext context,
-  TunnelState? tunnelState,
-  TunnelStartFailure? tunnelError,
-  bool enabled,
-) {
-  final appLocalizations = context.appLocalizations;
-  final state = tunnelState;
-  if (state == null) {
-    return enabled ? appLocalizations.enabled : appLocalizations.disabled;
+void _setVpn(WidgetRef ref, bool value) {
+  if (system.isIOS) {
+    if (value != ref.read(isStartProvider)) {
+      ref.read(commonActionProvider.notifier).toggleRunning();
+    }
+    return;
   }
-  return switch (state) {
-    TunnelState.connected => appLocalizations.connected,
-    TunnelState.pending => appLocalizations.connecting,
-    TunnelState.disconnected =>
-      tunnelError == null
-          ? appLocalizations.disconnected
-          : '${appLocalizations.disconnected}: '
-                '${tunnelStartFailureMessage(tunnelError, appLocalizations)}',
-  };
+  ref
+      .read(vpnSettingProvider.notifier)
+      .update((state) => state.copyWith(enable: value));
 }
 
 /// The VPN switch in the grid's control row, in place of the takeover tiles.
@@ -227,19 +212,18 @@ class VpnTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final appLocalizations = context.appLocalizations;
     final metrics = _tileMetricsOf(DashboardDensityScope.of(context));
-    final enabled = ref.watch(
-      vpnSettingProvider.select((state) => state.enable),
-    );
-    final tunnelState = ref.watch(tunnelStateProvider);
-    final tunnelError = ref.watch(tunnelErrorProvider);
+    final enabled = _vpnEnabled(ref);
     return DashboardCard(
       padding: EdgeInsets.zero,
       child: DashboardSwitchRow(
         glyph: AppGlyphs.vpn,
         title: 'VPN',
         subtitle: metrics.subtitle
-            ? _vpnSubtitle(context, tunnelState, tunnelError, enabled)
+            ? enabled
+                  ? appLocalizations.enabled
+                  : appLocalizations.disabled
             : null,
         value: enabled,
         iconSize: metrics.icon,
@@ -260,13 +244,10 @@ class VpnCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final appLocalizations = context.appLocalizations;
     final colorScheme = context.colorScheme;
     final colors = DashboardColors.of(context);
-    final enabled = ref.watch(
-      vpnSettingProvider.select((state) => state.enable),
-    );
-    final tunnelState = ref.watch(tunnelStateProvider);
-    final tunnelError = ref.watch(tunnelErrorProvider);
+    final enabled = _vpnEnabled(ref);
     void change(bool value) => _setVpn(ref, value);
     return DashboardCard(
       semanticLabel: 'VPN',
@@ -300,7 +281,9 @@ class VpnCard extends ConsumerWidget {
                   style: AppTextStyle.callout.of(context, emphasized: true),
                 ),
                 Text(
-                  _vpnSubtitle(context, tunnelState, tunnelError, enabled),
+                  enabled
+                      ? appLocalizations.enabled
+                      : appLocalizations.disabled,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: AppTextStyle.footnote

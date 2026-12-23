@@ -101,7 +101,6 @@ List<TimelineEvent> trackerTimelineEvents(
   required int? delay,
   required int? ruleIndex,
   required List<MitmExchangeSummary> exchanges,
-  required bool decrypted,
   VoidCallback? onOpenRequests,
 }) {
   final metadata = trackerInfo.metadata;
@@ -205,13 +204,13 @@ List<TimelineEvent> trackerTimelineEvents(
       at: at(timing?.dialEnd ?? timing?.connected),
       mark: failure != null ? RailMark.error : RailMark.step,
     ),
-    if (decrypted)
+    if (metadata.mitm)
       TimelineEvent(
         kind: appLocalizations.decryption,
         title: appLocalizations.connectionsDecrypted,
-        at: first?.start,
+        at: at(timing?.decrypted),
       ),
-    if (rsFeature && metadata.mitmRefused)
+    if (metadata.mitmRefused)
       TimelineEvent(
         kind: appLocalizations.decryption,
         title: appLocalizations.mitmCertificateRefused,
@@ -290,27 +289,14 @@ class TrackerTimeline extends ConsumerWidget {
     var exchanges = const <MitmExchangeSummary>[];
     if (onOpenRequests != null) {
       exchanges =
-          ref
-              .watch(mitmExchangesProvider(trackerInfo.metadata.host))
-              .value
-              ?.exchanges ??
+          ref.watch(mitmExchangesProvider(trackerInfo.id)).value?.exchanges ??
           const [];
     }
-    // The core never reports the MITM flag on a connection, so this also
-    // consults the hosts with recorded decrypted exchanges, as the row does.
-    final decrypted =
-        trackerInfo.metadata.mitm ||
-        (ref
-                .watch(mitmDecryptedHostsProvider)
-                .value
-                ?.contains(normalizeMitmHost(trackerInfo.metadata.host)) ??
-            false);
     final events = trackerTimelineEvents(
       context.appLocalizations,
       trackerInfo,
       onOpenRequests: onOpenRequests,
       exchanges: exchanges,
-      decrypted: decrypted,
       dnsQueries: dnsQueries,
       pickedBy: pickedBy,
       delay: delay != null && delay > 0 ? delay : null,
@@ -324,7 +310,6 @@ class TrackerTimeline extends ConsumerWidget {
     final timed = trackerInfo.timing != null;
     final times = timed ? _timeLabels(context, events) : null;
     return generateSection(
-      atTop: true,
       items: [
         for (final (index, event) in events.indexed)
           _EventRow(

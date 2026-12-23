@@ -3,13 +3,11 @@ import 'dart:io';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/common/mitm_trust.dart';
 import 'package:fl_clash/enum/enum.dart';
-import 'package:fl_clash/l10n/l10n.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 const _pem = '''-----BEGIN CERTIFICATE-----
 MIIBxjCCAW2gAwIBAgIUE7mKNCkR6iuATGzZPqCqjJNFbKswCgYIKoZIzj0EAwIw
@@ -101,7 +99,8 @@ void main() {
   tearDown(() => root.delete(recursive: true));
 
   Future<String> writeTemp(String content) async {
-    final file = File('${root.path}/temp-${written.length}.pem');
+    final file = File('${root.path}/temp-${written.length}/cert.pem');
+    await file.create(recursive: true);
     await file.writeAsString(content);
     written.add(content);
     return file.path;
@@ -115,7 +114,7 @@ void main() {
   });
 
   group('Android', () {
-    setUpAll(() => AppLocalizations.load(const Locale('en')));
+    setUpAll(() => loadAppLocalizations(const Locale('en')));
 
     void locate(
       _MockApp app, {
@@ -207,7 +206,10 @@ void main() {
         () => app.removeCaCertificateWithRoot(any()),
       ).thenAnswer((_) async => true);
 
-      expect(await AndroidMitmTrustStore(app).remove(_ca), isTrue);
+      expect(
+        await AndroidMitmTrustStore(app).remove(_ca),
+        MitmRemoveOutcome.removed,
+      );
       verify(() => app.removeCaCertificateWithRoot(any())).called(1);
     });
 
@@ -218,7 +220,23 @@ void main() {
         () => app.removeCaCertificateWithRoot(any()),
       ).thenAnswer((_) async => true);
 
-      expect(await AndroidMitmTrustStore(app).remove(_ca), isFalse);
+      expect(
+        await AndroidMitmTrustStore(app).remove(_ca),
+        MitmRemoveOutcome.userStore,
+      );
+    });
+
+    test('a system CA without su is left for the root manager', () async {
+      final app = _MockApp();
+      locate(app, system: true);
+      when(
+        () => app.removeCaCertificateWithRoot(any()),
+      ).thenAnswer((_) async => false);
+
+      expect(
+        await AndroidMitmTrustStore(app).remove(_ca),
+        MitmRemoveOutcome.needsRoot,
+      );
     });
   });
 
@@ -237,7 +255,7 @@ void main() {
       expect(processes.argumentsOf('/usr/bin/security').single, [
         'verify-cert',
         '-c',
-        '${root.path}/temp-0.pem',
+        '${root.path}/temp-0/cert.pem',
         '-p',
         'ssl',
         '-n',
@@ -293,9 +311,9 @@ void main() {
           'trustRoot',
           '-k',
           '/Users/someone/Library/Keychains/login.keychain-db',
-          '${root.path}/temp-0.pem',
+          '${root.path}/temp-0/cert.pem',
         ]);
-        expect(File('${root.path}/temp-0.pem').existsSync(), isFalse);
+        expect(File('${root.path}/temp-0/cert.pem').existsSync(), isFalse);
       },
     );
 
@@ -306,7 +324,7 @@ void main() {
     });
 
     test('removing deletes the CA by its hash', () async {
-      expect(await store().remove(_ca), isTrue);
+      expect(await store().remove(_ca), MitmRemoveOutcome.removed);
 
       expect(processes.argumentsOf('/usr/bin/security').single, [
         'delete-certificate',
@@ -329,12 +347,12 @@ void main() {
         '-addstore',
         '-user',
         'Root',
-        '${root.path}/temp-0.pem',
+        '${root.path}/temp-0/cert.pem',
       ]);
     });
 
     test('removing deletes the CA by its SHA-1', () async {
-      expect(await store().remove(_ca), isTrue);
+      expect(await store().remove(_ca), MitmRemoveOutcome.removed);
 
       expect(processes.argumentsOf('certutil').single, [
         '-user',
@@ -402,7 +420,7 @@ void main() {
         await touch('/home/.pki/nssdb/cert9.db');
         listDatabases(stays: false);
 
-        expect(await store().remove(_ca), isTrue);
+        expect(await store().remove(_ca), MitmRemoveOutcome.removed);
 
         expect(elevated, [
           ['/bin/sh', '-c', LinuxMitmTrustStore.removeScript, 'flclash'],
@@ -410,7 +428,7 @@ void main() {
       });
 
       test('asks for no elevation for a CA the bundle does not hold', () async {
-        expect(await store().remove(_ca), isTrue);
+        expect(await store().remove(_ca), MitmRemoveOutcome.removed);
 
         expect(elevated, isEmpty);
       });
@@ -419,41 +437,78 @@ void main() {
         files[LinuxMitmTrustStore.bundles.first] = _pem;
         elevation = false;
 
-        expect(await store().remove(_ca), isFalse);
+        expect(await store().remove(_ca), MitmRemoveOutcome.failed);
       });
 
       test('reports a database it could not clear', () async {
         await touch('/home/.pki/nssdb/cert9.db');
         listDatabases(stays: true);
 
-        expect(await store().remove(_ca), isFalse);
+        expect(await store().remove(_ca), MitmRemoveOutcome.failed);
       });
 
       test('reports databases no certutil can reach', () async {
         await touch('/home/.pki/nssdb/cert9.db');
 
-        expect(await store(certutil: false).remove(_ca), isFalse);
+        expect(
+          await store(certutil: false).remove(_ca),
+          MitmRemoveOutcome.failed,
+        );
       });
     });
+
+    void listTrust(String flags) {
+      processes.handle('${root.path}/bin/certutil', (arguments) {
+        if (arguments.contains('-a')) {
+          return ProcessResult(0, 0, _pem, '');
+        }
+        return ProcessResult(
+          0,
+          0,
+          '\nCertificate Nickname                                         '
+              'Trust Attributes\n'
+              '                                                             '
+              'SSL,S/MIME,JAR/XPI\n\n'
+              '${LinuxMitmTrustStore.nickname} #2                           '
+              'CT,C,C\n'
+              '${LinuxMitmTrustStore.nickname}                              '
+              '$flags\n',
+          '',
+        );
+      });
+    }
 
     test('a CA in the system bundle and every browser is trusted', () async {
       files[LinuxMitmTrustStore.bundles.first] = 'other\n$_pem';
       await touch('/home/.pki/nssdb/cert9.db');
-      processes.stub('${root.path}/bin/certutil', stdout: _pem);
+      listTrust('C,,');
 
       final check = await store().check(_ca, issueLeaf);
 
       expect(check.trust, MitmTrust.ready);
       expect(check.missingStores, isEmpty);
-      expect(processes.argumentsOf('${root.path}/bin/certutil').single, [
-        '-d',
-        'sql:${database('/.pki/nssdb')}',
-        '-L',
-        '-n',
-        LinuxMitmTrustStore.nickname,
-        '-a',
+      expect(check.untrustedStores, isEmpty);
+      final db = 'sql:${database('/.pki/nssdb')}';
+      expect(processes.argumentsOf('${root.path}/bin/certutil'), [
+        ['-d', db, '-L', '-n', LinuxMitmTrustStore.nickname, '-a'],
+        ['-d', db, '-L'],
       ]);
     });
+
+    test(
+      'a browser that holds the CA without SSL trust is told apart',
+      () async {
+        files[LinuxMitmTrustStore.bundles.first] = _pem;
+        await touch('/home/.pki/nssdb/cert9.db');
+        listTrust('c,C,C');
+
+        final check = await store().check(_ca, issueLeaf);
+
+        expect(check.trust, MitmTrust.untrusted);
+        expect(check.missingStores, isEmpty);
+        expect(check.untrustedStores, ['Chrome']);
+      },
+    );
 
     test('a browser without the CA leaves it partly trusted', () async {
       files[LinuxMitmTrustStore.bundles.last] = _pem;
@@ -492,7 +547,7 @@ void main() {
 
       expect(await store().install(_ca), MitmInstallOutcome.installed);
 
-      final pemPath = '${root.path}/temp-0.pem';
+      final pemPath = '${root.path}/temp-0/cert.pem';
       expect(elevated, [
         [
           '/bin/sh',
@@ -525,94 +580,6 @@ void main() {
 
       await expectLater(store().install(_ca), throwsA(anything));
       expect(processes.runs, isEmpty);
-    });
-  });
-
-  group('iOS', () {
-    Future<(int, String, List<int>)> get(Uri uri) async {
-      final client = HttpClient();
-      try {
-        final request = await client.getUrl(uri);
-        final response = await request.close();
-        final body = await response.fold<List<int>>(
-          [],
-          (bytes, chunk) => bytes..addAll(chunk),
-        );
-        return (
-          response.statusCode,
-          response.headers.contentType?.mimeType ?? '',
-          body,
-        );
-      } finally {
-        client.close();
-      }
-    }
-
-    test('the local server serves the CA as a DER .cer', () async {
-      final server = await MitmCertificateServer.start(mitmCertificateDer(_ca));
-      addTearDown(server.close);
-      final (status, type, body) = await get(server.uri);
-      expect(status, HttpStatus.ok);
-      expect(type, 'application/x-x509-ca-cert');
-      expect(body, mitmCertificateDer(_ca));
-      final (missing, _, _) = await get(server.uri.resolve('/nope'));
-      expect(missing, HttpStatus.notFound);
-    });
-
-    test('the local server stops itself after its lifetime', () async {
-      final server = await MitmCertificateServer.start(
-        mitmCertificateDer(_ca),
-        lifetime: const Duration(milliseconds: 50),
-      );
-      var closed = false;
-      for (var i = 0; i < 10 && !closed; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 100));
-        try {
-          await get(server.uri);
-        } catch (_) {
-          closed = true;
-        }
-      }
-      expect(closed, isTrue);
-    });
-
-    test('install via Safari opens the download in the browser', () async {
-      final launched = <(Uri, LaunchMode)>[];
-      final store = IOSMitmTrustStore(
-        launch: (uri, {mode = LaunchMode.platformDefault}) async {
-          launched.add((uri, mode));
-          return true;
-        },
-      );
-      final outcome = await store.installViaSafari(_ca);
-      expect(outcome, MitmInstallOutcome.prompted);
-      expect(launched, hasLength(1));
-      final (uri, mode) = launched.single;
-      expect(mode, LaunchMode.externalApplication);
-      final (status, _, body) = await get(uri);
-      expect(status, HttpStatus.ok);
-      expect(body, mitmCertificateDer(_ca));
-    });
-
-    test('a failed browser launch closes the server', () async {
-      Uri? launched;
-      final store = IOSMitmTrustStore(
-        launch: (uri, {mode = LaunchMode.platformDefault}) async {
-          launched = uri;
-          return false;
-        },
-      );
-      await expectLater(
-        store.installViaSafari(_ca),
-        throwsA(
-          isA<MessageException>().having(
-            (error) => error.message,
-            'message',
-            currentAppLocalizations.mitmSystemStoreFailed,
-          ),
-        ),
-      );
-      await expectLater(get(launched!), throwsA(anything));
     });
   });
 }

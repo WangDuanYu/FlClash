@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -7,13 +6,19 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:ffi/ffi.dart';
-import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:flutter/services.dart' show MethodChannel, PlatformException;
 import 'package:path/path.dart';
-import 'package:url_launcher/url_launcher.dart';
+
+import 'app_localizations.dart';
+import 'constant.dart';
+import 'exception.dart';
+import 'file.dart';
+import 'linux_elevation.dart';
+import 'print.dart';
+import 'system.dart';
 
 /// The name of the leaf the Core signs for a trust store to verify.
 const mitmCheckHost = 'mitm-check.flclash.invalid';
@@ -27,6 +32,7 @@ class MitmTrustCheck {
   const MitmTrustCheck(
     this.trust, {
     this.missingStores = const [],
+    this.untrustedStores = const [],
     this.certutilInstall,
     this.systemStore = false,
     this.rootAvailable = false,
@@ -41,6 +47,9 @@ class MitmTrustCheck {
 
   /// Linux: the browsers whose databases still lack the CA, by name.
   final List<String> missingStores;
+
+  /// Linux: the browsers that hold the CA without trusting it for TLS.
+  final List<String> untrustedStores;
 
   /// Linux: the command that installs certutil, which those databases need.
   final String? certutilInstall;
@@ -58,15 +67,11 @@ abstract interface class MitmTrustStore {
 
   Future<MitmInstallOutcome> install(MitmCertificate ca);
 
-  /// Takes [ca] out of the store before a new CA replaces it. False where
-  /// only the user can, in the system's settings.
-  Future<bool> remove(MitmCertificate ca);
+  /// Takes [ca] out of the store; the CA itself stays with the Core.
+  Future<MitmRemoveOutcome> remove(MitmCertificate ca);
 }
 
 MitmTrustStore? mitmTrustStoreForPlatform() {
-  if (system.isIOS) {
-    return IOSMitmTrustStore();
-  }
   if (system.isMacOS) {
     return MacOSMitmTrustStore(home: Platform.environment['HOME'] ?? '');
   }
@@ -82,7 +87,71 @@ MitmTrustStore? mitmTrustStoreForPlatform() {
   if (system.isAndroid && app != null) {
     return AndroidMitmTrustStore(app!);
   }
+  if (system.isIOS) {
+    return IOSMitmTrustStore();
+  }
   return null;
+}
+
+/// iOS keeps trust in Settings: the user installs the exported CA as a
+/// profile and enables full trust by hand. The check asks the system
+/// to evaluate a leaf the Core signed, which only passes once both
+/// steps are done.
+class IOSMitmTrustStore implements MitmTrustStore {
+  static const _channel = MethodChannel('$packageName/service');
+
+  @override
+  Future<MitmTrustCheck> check(
+    MitmCertificate ca,
+    Future<String> Function() issueLeaf,
+  ) async {
+    try {
+      final leaf = await issueLeaf();
+      final trusted = await _channel.invokeMethod<bool>('mitmTrustCheck', {
+        'leaf': leaf,
+        'ca': ca.pem,
+        'host': mitmCheckHost,
+      });
+      return MitmTrustCheck(
+        trusted == true ? MitmTrust.ready : MitmTrust.notInstalled,
+      );
+    } catch (error) {
+      commonPrint.log(
+        'MITM trust check failed: $error',
+        logLevel: LogLevel.warning,
+      );
+      return const MitmTrustCheck(MitmTrust.notInstalled);
+    }
+  }
+
+  /// Hands the CA profile to Safari to download for Settings.
+  @override
+  Future<MitmInstallOutcome> install(MitmCertificate ca) async {
+    try {
+      final presented = await _channel.invokeMethod<bool>(
+        'mitmInstallCertificate',
+        {'pem': ca.pem, 'name': 'FlClash CA'},
+      );
+      if (presented != true) {
+        throw MessageException(
+          currentAppLocalizations.mitmCertificateInstallFailed,
+        );
+      }
+      return MitmInstallOutcome.prompted;
+    } on PlatformException catch (error) {
+      commonPrint.log(
+        'MITM certificate install failed: ${error.message}',
+        logLevel: LogLevel.warning,
+      );
+      throw MessageException(
+        currentAppLocalizations.mitmCertificateInstallFailed,
+      );
+    }
+  }
+
+  @override
+  Future<MitmRemoveOutcome> remove(MitmCertificate ca) async =>
+      MitmRemoveOutcome.userStore;
 }
 
 List<int> mitmCertificateDer(MitmCertificate ca) {
@@ -102,11 +171,13 @@ String mitmSha1Hex(MitmCertificate ca) =>
 String mitmSha256Hex(MitmCertificate ca) =>
     ca.fingerprint.replaceAll(':', '').toUpperCase();
 
+/// Writes [content] into a directory of its own, removed with it after use.
 typedef TempFileWriter = Future<String> Function(String content);
 
 Future<String> _writeTempFile(String content) async {
-  final file = File(await appPath.tempFilePath);
-  await file.safeWriteAsString(content);
+  final dir = await Directory.systemTemp.createTemp('flclash-ca-');
+  final file = File(join(dir.path, 'cert.pem'));
+  await file.writeAsString(content);
   return file.path;
 }
 
@@ -119,7 +190,7 @@ Future<T> _withTempFile<T>(
   try {
     return await use(path);
   } finally {
-    await File(path).safeDelete();
+    await File(path).parent.safeDelete(recursive: true);
   }
 }
 
@@ -138,128 +209,6 @@ Future<ProcessResult> _runChecked(
     );
   }
   return result;
-}
-
-/// Serves the CA as a DER `.cer` on loopback so Safari downloads it as a profile.
-class MitmCertificateServer {
-  MitmCertificateServer._(this._server, this._der, Duration lifetime)
-    : _stop = Timer(lifetime, () => _server.close(force: true));
-
-  final HttpServer _server;
-  final List<int> _der;
-  final Timer _stop;
-
-  Uri get uri => Uri(
-    scheme: 'http',
-    host: '127.0.0.1',
-    port: _server.port,
-    path: '/flclash-ca.cer',
-  );
-
-  static Future<MitmCertificateServer> start(
-    List<int> der, {
-    Duration lifetime = const Duration(minutes: 2),
-  }) async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    final served = MitmCertificateServer._(server, der, lifetime);
-    server.listen(served._serve, onError: (_) {});
-    return served;
-  }
-
-  Future<void> close() async {
-    _stop.cancel();
-    await _server.close(force: true);
-  }
-
-  void _serve(HttpRequest request) {
-    unawaited(
-      _handle(request).catchError((Object _) {
-        request.response.close().catchError((Object _) {});
-      }),
-    );
-  }
-
-  Future<void> _handle(HttpRequest request) async {
-    final response = request.response;
-    response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
-    if (request.method != 'GET' || request.uri.path != '/flclash-ca.cer') {
-      response.statusCode = HttpStatus.notFound;
-      await response.close();
-      return;
-    }
-    response.headers
-      ..contentType = ContentType('application', 'x-x509-ca-cert')
-      ..set('content-disposition', 'attachment; filename="FlClash CA.cer"');
-    response.contentLength = _der.length;
-    response.add(_der);
-    await response.close();
-  }
-}
-
-typedef UrlLauncher = Future<bool> Function(Uri url, {LaunchMode mode});
-
-/// iOS verifies the CA through the system trust store with SecTrust: the
-/// leaf issued for [mitmCheckHost] only validates when the CA is installed
-/// and fully trusted. Install shares the CA file; the user installs it from
-/// Files and enables trust in Settings.
-class IOSMitmTrustStore implements MitmTrustStore {
-  IOSMitmTrustStore({MethodChannel? channel, UrlLauncher launch = launchUrl})
-    : _channel = channel ?? const MethodChannel('$packageName/service'),
-      _launch = launch;
-
-  final MethodChannel _channel;
-  final UrlLauncher _launch;
-  MitmCertificateServer? _server;
-
-  @override
-  Future<MitmTrustCheck> check(
-    MitmCertificate ca,
-    Future<String> Function() issueLeaf,
-  ) async {
-    final leaf = await issueLeaf();
-    final trust = await _channel.invokeMethod<String>(
-      'checkMitmCertificateTrust',
-      {'leafPem': leaf, 'caPem': ca.pem, 'host': mitmCheckHost},
-    );
-    return MitmTrustCheck(switch (trust) {
-      'ready' => MitmTrust.ready,
-      'untrusted' => MitmTrust.untrusted,
-      _ => MitmTrust.notInstalled,
-    });
-  }
-
-  @override
-  Future<MitmInstallOutcome> install(MitmCertificate ca) async {
-    final shared = await _channel.invokeMethod<bool>('shareMitmCertificate', {
-      'pem': ca.pem,
-      'fileName': mitmSavedFileName(ca),
-    });
-    if (shared != true) {
-      throw MessageException(currentAppLocalizations.mitmSystemStoreFailed);
-    }
-    return MitmInstallOutcome.prompted;
-  }
-
-  Future<MitmInstallOutcome> installViaSafari(MitmCertificate ca) async {
-    await _server?.close();
-    final server = _server = await MitmCertificateServer.start(
-      mitmCertificateDer(ca),
-    );
-    final opened = await _launch(
-      server.uri,
-      mode: LaunchMode.externalApplication,
-    );
-    if (!opened) {
-      await _server?.close();
-      _server = null;
-      throw MessageException(currentAppLocalizations.mitmSystemStoreFailed);
-    }
-    return MitmInstallOutcome.prompted;
-  }
-
-  /// An app cannot remove a user certificate on iOS.
-  @override
-  Future<bool> remove(MitmCertificate ca) async => false;
 }
 
 class MacOSMitmTrustStore implements MitmTrustStore {
@@ -336,7 +285,7 @@ class MacOSMitmTrustStore implements MitmTrustStore {
   }
 
   @override
-  Future<bool> remove(MitmCertificate ca) async {
+  Future<MitmRemoveOutcome> remove(MitmCertificate ca) async {
     await _runChecked(run, _security, [
       'delete-certificate',
       '-Z',
@@ -344,7 +293,7 @@ class MacOSMitmTrustStore implements MitmTrustStore {
       '-t',
       _keychain,
     ]);
-    return true;
+    return MitmRemoveOutcome.removed;
   }
 }
 
@@ -383,14 +332,14 @@ class WindowsMitmTrustStore implements MitmTrustStore {
   }
 
   @override
-  Future<bool> remove(MitmCertificate ca) async {
+  Future<MitmRemoveOutcome> remove(MitmCertificate ca) async {
     await _runChecked(run, 'certutil', [
       '-user',
       '-delstore',
       'Root',
       mitmSha1Hex(ca),
     ]);
-    return true;
+    return MitmRemoveOutcome.removed;
   }
 }
 
@@ -668,6 +617,24 @@ fi
     return listed.contains(base64.encode(mitmCertificateDer(ca)));
   }
 
+  /// A CA for TLS needs `C` in the SSL field of the trust `certutil -L` lists.
+  Future<bool> _trustedForTls(String certutil, String database) async {
+    final result = await run(certutil, ['-d', 'sql:$database', '-L']);
+    if (result.exitCode != 0) {
+      return false;
+    }
+    final flags = RegExp(r'^\s+([A-Za-z]*),[A-Za-z]*,[A-Za-z]*\s*$');
+    for (final line in LineSplitter.split('${result.stdout}')) {
+      if (!line.startsWith(nickname)) {
+        continue;
+      }
+      if (flags.firstMatch(line.substring(nickname.length)) case final match?) {
+        return match.group(1)!.contains('C');
+      }
+    }
+    return false;
+  }
+
   @override
   Future<MitmTrustCheck> check(
     MitmCertificate ca,
@@ -677,20 +644,25 @@ fi
     final databases = await nssDatabases();
     final certutil = _findExecutable('certutil');
     final missing = <String>[];
+    final untrusted = <String>[];
     for (final MapEntry(key: database, value: browser) in databases.entries) {
       if (certutil == null || !await _inDatabase(certutil, database, ca)) {
         missing.add(browser);
+      } else if (!await _trustedForTls(certutil, database)) {
+        untrusted.add(browser);
       }
     }
-    final trust = switch ((system, missing.length)) {
-      (true, 0) => MitmTrust.ready,
-      (false, final count) when count == databases.length =>
-        MitmTrust.notInstalled,
-      _ => MitmTrust.untrusted,
-    };
+    final everyBrowserTrusts = missing.isEmpty && untrusted.isEmpty;
+    final noBrowserHolds = missing.length == databases.length;
+    final trust = system && everyBrowserTrusts
+        ? MitmTrust.ready
+        : !system && noBrowserHolds
+        ? MitmTrust.notInstalled
+        : MitmTrust.untrusted;
     return MitmTrustCheck(
       trust,
       missingStores: missing,
+      untrustedStores: untrusted,
       certutilInstall: certutil == null && databases.isNotEmpty
           ? certutilInstallCommand()
           : null,
@@ -734,13 +706,13 @@ fi
   }
 
   @override
-  Future<bool> remove(MitmCertificate ca) async {
+  Future<MitmRemoveOutcome> remove(MitmCertificate ca) async {
     var removed = await _removeFromDatabases(ca);
     if (await inSystemBundle(ca) &&
         !await elevate(['/bin/sh', '-c', removeScript, 'flclash'])) {
       removed = false;
     }
-    return removed;
+    return removed ? MitmRemoveOutcome.removed : MitmRemoveOutcome.failed;
   }
 
   Future<bool> _removeFromDatabases(MitmCertificate ca) async {
@@ -815,13 +787,13 @@ class AndroidMitmTrustStore implements MitmTrustStore {
 
   /// An app cannot remove a user certificate.
   @override
-  Future<bool> remove(MitmCertificate ca) async {
+  Future<MitmRemoveOutcome> remove(MitmCertificate ca) async {
     final der = mitmCertificateDer(ca);
     final found = await platform.locateCaCertificate(der);
     if (found.system &&
         (!found.root || !await platform.removeCaCertificateWithRoot(der))) {
-      return false;
+      return MitmRemoveOutcome.needsRoot;
     }
-    return !found.user;
+    return found.user ? MitmRemoveOutcome.userStore : MitmRemoveOutcome.removed;
   }
 }

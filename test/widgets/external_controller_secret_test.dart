@@ -1,3 +1,4 @@
+import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/providers/app.dart';
 import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/providers/database.dart';
@@ -42,57 +43,75 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  void setSecret(String secret) {
-    container
-        .read(patchClashConfigProvider.notifier)
-        .update((state) => state.copyWith(secret: secret));
+  Future<void> tapControllerSwitch(WidgetTester tester) async {
+    await tester.tap(
+      find.descendant(
+        of: find.widgetWithText(ListRow, 'External controller'),
+        matching: find.byType(Switch),
+      ),
+    );
+    await tester.pumpAndSettle();
   }
 
-  Future<void> submitSecret(WidgetTester tester, String text) async {
+  testWidgets('opening the controller shows the secret it was given', (
+    tester,
+  ) async {
+    await pumpGeneralView(tester);
+    expect(find.text(_secretLabel), findsNothing);
+
+    await tapControllerSwitch(tester);
+
+    final config = container.read(patchClashConfigProvider);
+    expect(config.externalController, ExternalControllerStatus.open);
+    expect(config.secret, hasLength(32));
+    expect(find.text(_secretLabel), findsOneWidget);
+    expect(find.text(config.secret), findsOneWidget);
+  });
+
+  testWidgets('a secret typed into the row replaces the generated one', (
+    tester,
+  ) async {
+    await pumpGeneralView(tester);
+    await tapControllerSwitch(tester);
+
     await tester.tap(find.text(_secretLabel));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextFormField), text);
+    await tester.enterText(find.byType(TextFormField), '  my-own-secret ');
     await tester.pumpAndSettle();
     await tester.tap(find.text('Submit'));
     await tester.pumpAndSettle();
-  }
-
-  testWidgets('the secret row is always visible, with no toggle to open', (
-    tester,
-  ) async {
-    await pumpGeneralView(tester);
-
-    expect(find.text(_secretLabel), findsOneWidget);
-    expect(find.widgetWithText(ListRow, 'External controller'), findsNothing);
-  });
-
-  testWidgets('the row shows the stored secret', (tester) async {
-    await pumpGeneralView(tester);
-    setSecret('first-secret');
-    await tester.pumpAndSettle();
-
-    expect(find.text('first-secret'), findsOneWidget);
-  });
-
-  testWidgets('a secret typed into the row replaces the stored one', (
-    tester,
-  ) async {
-    await pumpGeneralView(tester);
-    setSecret('first-secret');
-    await tester.pumpAndSettle();
-
-    await submitSecret(tester, '  my-own-secret ');
 
     expect(container.read(patchClashConfigProvider).secret, 'my-own-secret');
   });
 
   testWidgets('the row refuses an empty secret', (tester) async {
     await pumpGeneralView(tester);
-    setSecret('first-secret');
+    await tapControllerSwitch(tester);
+    final generated = container.read(patchClashConfigProvider).secret;
+
+    await tester.tap(find.text(_secretLabel));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), '   ');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Submit'));
     await tester.pumpAndSettle();
 
-    await submitSecret(tester, '   ');
+    expect(container.read(patchClashConfigProvider).secret, generated);
+  });
 
-    expect(container.read(patchClashConfigProvider).secret, 'first-secret');
+  testWidgets('closing the controller drops the secret and its row', (
+    tester,
+  ) async {
+    await pumpGeneralView(tester);
+    await tapControllerSwitch(tester);
+
+    await tapControllerSwitch(tester);
+
+    expect(
+      container.read(patchClashConfigProvider).externalController,
+      ExternalControllerStatus.close,
+    );
+    expect(container.read(patchClashConfigProvider).secret, isEmpty);
+    expect(find.text(_secretLabel), findsNothing);
   });
 }

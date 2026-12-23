@@ -1,5 +1,6 @@
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/models/custom_proxy_names.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
@@ -7,10 +8,6 @@ import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-
-/// The member icon's size, matching the selected node's icon in the group
-/// header's bottom row.
-const _memberIconSize = 16.0;
 
 void selectGroupProxy(
   WidgetRef ref, {
@@ -216,17 +213,6 @@ class ProxyCard extends ConsumerWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   spacing: 4,
                   children: [
-                    if (proxy.icon.isNotEmpty)
-                      SizedBox(
-                        height: measure.textHeight(AppTextStyle.subheadline),
-                        child: Center(
-                          child: GroupBrandIcon(
-                            src: proxy.icon,
-                            name: proxy.name,
-                            size: _memberIconSize,
-                          ),
-                        ),
-                      ),
                     Expanded(child: proxyNameText),
                     if (pinned)
                       SelectionBadge(glyph: Glyphs.pin, tonal: !inUse)

@@ -1,7 +1,4 @@
-import 'package:fl_clash/core/controller.dart';
-import 'package:fl_clash/core/external_controller.dart';
-import 'package:fl_clash/core/interface.dart';
-import 'package:fl_clash/core/method.dart';
+import 'package:fl_clash/core/core.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/connection/connection.dart';
 import 'package:fl_clash/models/models.dart';
@@ -13,37 +10,17 @@ import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mocktail/mocktail.dart';
 
 import '../../helpers/route_cover.dart';
 import '../../helpers/test_app.dart';
 import '../../helpers/test_profiles.dart';
 import '../../helpers/host_scaffold.dart';
 
-class _MockCore extends Mock implements CoreHandlerInterface {}
-
-// Widget tests cannot make real HTTP requests (the test binding answers
-// 400 to every HttpClient call), so the 9090 client is faked here: the
-// mixin only calls fetchConnections on it.
-class _FakeExternalControllerClient extends ExternalControllerClient {
-  _FakeExternalControllerClient(this.snapshot)
-    : super(baseUri: Uri.parse('http://127.0.0.1:9090'));
-
-  final ExternalControllerSnapshot? snapshot;
-  int fetchConnectionsCalls = 0;
-
-  @override
-  Future<ExternalControllerSnapshot?> fetchConnections() async {
-    fetchConnectionsCalls++;
-    return snapshot;
-  }
-}
-
 const _mobileSize = Size(400, 800);
 
 TrackerInfo _request(int index) {
   return TrackerInfo(
-    id: '$index',
+    id: index,
     start: DateTime.utc(2026),
     metadata: Metadata(
       network: 'tcp',
@@ -58,6 +35,23 @@ TrackerInfo _request(int index) {
   );
 }
 
+ConnectionInfo _open(int id) {
+  return ConnectionInfo(
+    id: id,
+    start: DateTime.utc(2026).millisecondsSinceEpoch,
+    network: 'tcp',
+    sourceIp: '127.0.0.1',
+    sourcePort: 50000,
+    destinationPort: 443,
+    host: 'open-$id.test',
+    inboundType: 'mixed',
+    chains: const ['Proxy'],
+    rule: 'MATCH',
+    upload: 0,
+    download: 0,
+  );
+}
+
 Finder _stat(String label) => find.descendant(
   of: find.byType(ConnectionStatsCard),
   matching: find.text(label),
@@ -66,27 +60,25 @@ Finder _stat(String label) => find.descendant(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late _MockCore core;
   late ProviderContainer container;
 
-  ProviderContainer createContainer({ExternalControllerClient? client}) {
-    return ProviderContainer(
-      overrides: [
-        profilesProvider.overrideWith(TestProfiles.new),
-        coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
-        coreStatusProvider.overrideWithBuild((_, _) => CoreStatus.connected),
-        if (client != null)
-          externalControllerClientProvider.overrideWithValue(client),
-      ],
-    );
+  void holdOpen(int count) {
+    container
+        .read(connectionBookProvider)
+        .apply(
+          ConnectionsReset(
+            ConnectionSnapshot([for (var i = 0; i < count; i++) _open(i)]),
+          ),
+        );
   }
 
   setUp(() {
-    core = _MockCore();
-    when(
-      () => core.getConnectionCount(),
-    ).thenAnswer((_) async => 0);
-    container = createContainer();
+    container = ProviderContainer(
+      overrides: [
+        profilesProvider.overrideWith(TestProfiles.new),
+        coreStatusProvider.overrideWithBuild((_, _) => CoreStatus.connected),
+      ],
+    );
     globalState.container = container;
   });
 
@@ -124,99 +116,11 @@ void main() {
   }
 
   testWidgets('counts what the Core is holding open', (tester) async {
-    when(
-      () => core.getConnectionCount(),
-    ).thenAnswer((_) async => 34);
+    holdOpen(34);
 
     await pumpCard(tester);
 
     expect(find.text('34'), findsOneWidget);
-
-    await teardownCard(tester);
-  });
-
-  testWidgets('takes the 9090 snapshot count over the Core count', (
-    tester,
-  ) async {
-    when(
-      () => core.getConnectionCount(),
-    ).thenAnswer((_) async => 34);
-    final client = _FakeExternalControllerClient(
-      ExternalControllerSnapshot(
-        uploadTotal: 1000,
-        downloadTotal: 2000,
-        connections: [for (var i = 0; i < 61; i++) _request(i)],
-      ),
-    );
-    addTearDown(client.close);
-    container.dispose();
-    container = createContainer(client: client);
-    globalState.container = container;
-
-    await pumpCard(tester);
-    await tester.pump(const Duration(seconds: 2));
-
-    expect(find.text('61'), findsOneWidget);
-    expect(find.text('34'), findsNothing);
-    expect(client.fetchConnectionsCalls, greaterThan(0));
-
-    await teardownCard(tester);
-  });
-
-  testWidgets('falls back to the Core count when 9090 answers nothing', (
-    tester,
-  ) async {
-    when(
-      () => core.getConnectionCount(),
-    ).thenAnswer((_) async => 34);
-    final client = _FakeExternalControllerClient(null);
-    addTearDown(client.close);
-    container.dispose();
-    container = createContainer(client: client);
-    globalState.container = container;
-
-    await pumpCard(tester);
-    await tester.pump(const Duration(seconds: 2));
-
-    expect(find.text('34'), findsOneWidget);
-    expect(client.fetchConnectionsCalls, greaterThan(0));
-
-    await teardownCard(tester);
-  });
-
-  testWidgets('takes the 9090 snapshot count even when the Core fails', (
-    tester,
-  ) async {
-    when(() => core.getConnectionCount()).thenThrow(
-      const CoreMethodException(code: 'empty_response', message: 'empty'),
-    );
-    final client = _FakeExternalControllerClient(
-      ExternalControllerSnapshot(
-        uploadTotal: 1000,
-        downloadTotal: 2000,
-        connections: [for (var i = 0; i < 61; i++) _request(i)],
-      ),
-    );
-    addTearDown(client.close);
-    container.dispose();
-    container = createContainer(client: client);
-    container.read(runningVpnOptionsProvider.notifier).value = const VpnOptions(
-      enable: true,
-      port: 7890,
-      ipv6: false,
-      dnsHijacking: false,
-      accessControlProps: AccessControlProps(),
-      allowBypass: false,
-      systemProxy: false,
-      bypassDomain: [],
-      stack: 'gvisor',
-    );
-    globalState.container = container;
-
-    await pumpCard(tester);
-    await tester.pump(const Duration(seconds: 2));
-
-    expect(find.text('61'), findsOneWidget);
 
     await teardownCard(tester);
   });
@@ -288,15 +192,25 @@ void main() {
 
   testWidgets('a count too long for a third of a phone is shortened in any '
       'locale', (tester) async {
-    when(
-      () => core.getConnectionCount(),
-    ).thenAnswer((_) async => 99999);
+    holdOpen(99999);
     container.read(requestCountProvider.notifier).value = 123456;
 
     await pumpCard(tester, locale: const Locale('zh', 'CN'));
 
     expect(find.text('99,999'), findsOneWidget);
     expect(find.text('123K'), findsOneWidget);
+
+    await teardownCard(tester);
+  });
+
+  testWidgets('a new language relabels the counts', (tester) async {
+    await pumpCard(tester);
+    expect(find.text('Live connections'), findsOneWidget);
+
+    await pumpCard(tester, locale: const Locale('fr'));
+
+    expect(find.text('Connexions en direct'), findsOneWidget);
+    expect(find.text('Live connections'), findsNothing);
 
     await teardownCard(tester);
   });
@@ -336,13 +250,13 @@ void main() {
     final notifier = container.read(requestsProvider.notifier);
     var next = 0;
     while (next < 200) {
-      notifier.addRequest(_request(next++));
+      notifier.addRequests([_request(next++)]);
     }
     await pumpCard(tester);
     await tester.tap(_stat('Recent requests'));
     await tester.pumpAndSettle();
     final list = find.descendant(
-      of: find.byType(RecordFeedView<String>),
+      of: find.byType(RecordFeedView<int>),
       matching: find.byType(Scrollable),
     );
     ScrollPosition position() =>
@@ -354,7 +268,7 @@ void main() {
     for (var frame = 0; frame < 40; frame++) {
       if (frame % 10 == 0) {
         for (var i = 0; i < 5; i++) {
-          notifier.addRequest(_request(next++));
+          notifier.addRequests([_request(next++)]);
         }
       }
       await gesture.moveBy(const Offset(0, -6));
@@ -375,11 +289,11 @@ void main() {
   testWidgets('a page pushed over the card and popped rebuilds none of it', (
     tester,
   ) async {
-    when(() => core.getConnectionCount()).thenAnswer((_) async => 34);
+    holdOpen(34);
     await pumpCard(tester);
 
     expect(
-      await rebuildsWhileCovered<ConnectionStatsCard>(
+      await rebuildsWhileCovered<PressSurface>(
         tester,
         find.byType(ConnectionStatsCard),
       ),

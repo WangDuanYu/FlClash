@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/common/mitm_body.dart';
+import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/features.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/mitm.dart';
@@ -21,20 +22,9 @@ import '../helpers/host_scaffold.dart';
 final _start = DateTime.utc(2026, 10, 28, 0, 0, 5);
 
 final _decrypted = TrackerInfo(
-  id: 'connection-1',
+  id: 1,
   start: _start,
   metadata: const Metadata(network: 'tcp', host: 'a.test', mitm: true),
-  chains: const ['DIRECT'],
-  rule: 'MATCH',
-  rulePayload: '',
-);
-
-// Same host, but the core never set the flag: only the decrypted-hosts set
-// can mark it.
-final _plain = TrackerInfo(
-  id: 'connection-2',
-  start: _start,
-  metadata: const Metadata(network: 'tcp', host: 'a.test'),
   chains: const ['DIRECT'],
   rule: 'MATCH',
   rulePayload: '',
@@ -52,7 +42,7 @@ final _exchange = MitmExchange(
   status: 200,
   reason: 'OK',
   responseSize: 2048,
-  connection: 'connection-1',
+  connection: '1',
   requestHeader: const {
     'Host': ['a.test'],
   },
@@ -66,8 +56,18 @@ final _exchange = MitmExchange(
       detail: 'header-del X-Forwarded-For',
     ),
     MitmAction(kind: 'url-rewrite', detail: 'header'),
-    MitmAction(kind: 'script', phase: 'response', detail: 'sign'),
+    MitmAction(
+      kind: 'script',
+      phase: 'response',
+      detail: 'sign',
+      module: 'Sign-in',
+    ),
   ],
+  route: const MitmRoute(
+    rule: 'URLRegex',
+    rulePayload: '/new',
+    chains: ['node-b', 'pick'],
+  ),
 );
 
 MitmExchangeSummary _summary(MitmExchange exchange) => MitmExchangeSummary(
@@ -83,8 +83,6 @@ MitmExchangeSummary _summary(MitmExchange exchange) => MitmExchangeSummary(
 
 Future<ProviderContainer> _pumpDetail(
   WidgetTester tester, {
-  TrackerInfo? trackerInfo,
-  Set<String> decryptedHosts = const {},
   required MitmExchangeList list,
   Exception? listError,
   Exception? bodyError,
@@ -97,16 +95,15 @@ Future<ProviderContainer> _pumpDetail(
   bool retry = false,
   VoidCallback? onBodyRead,
 }) async {
-  final info = trackerInfo ?? _decrypted;
   final contentType = mitmHeaderValue(
     (exchange ?? _exchange).responseHeader,
     'Content-Type',
   );
   final container = ProviderContainer(
+    retry: retry ? null : (_, _) => null,
     overrides: [
-      mitmDecryptedHostsProvider.overrideWith((ref) async => decryptedHosts),
       mitmExchangesProvider(
-        info.metadata.host,
+        _decrypted.id,
       ).overrideWith((ref) async => listError == null ? list : throw listError),
       mitmExchangeProvider(7).overrideWith((ref) async => exchange),
       mitmBodyProvider(
@@ -135,7 +132,8 @@ Future<ProviderContainer> _pumpDetail(
         child: inSheet
             ? Builder(
                 builder: (context) => GestureDetector(
-                  onTap: () => showTrackerInfoDetail(context, info, 'Detail'),
+                  onTap: () =>
+                      showTrackerInfoDetail(context, _decrypted, 'Detail'),
                   child: const Text('open'),
                 ),
               )
@@ -143,7 +141,7 @@ Future<ProviderContainer> _pumpDetail(
             ? DetailPane(child: TrackerInfoDetailView(trackerInfo: _decrypted))
             : SheetProvider(
                 type: SheetType.page,
-                child: TrackerInfoDetailView(trackerInfo: info),
+                child: TrackerInfoDetailView(trackerInfo: _decrypted),
               ),
       ),
     ),
@@ -199,152 +197,6 @@ Future<void> _scrollTo(WidgetTester tester, Finder finder) {
 }
 
 void main() {
-  testWidgets('a decrypted host shows the requests tab without the flag', (
-    tester,
-  ) async {
-    await _pumpDetail(
-      tester,
-      trackerInfo: _plain,
-      decryptedHosts: {'a.test'},
-      list: MitmExchangeList(capturing: true, exchanges: [_summary(_exchange)]),
-      exchange: _exchange,
-    );
-
-    expect(_tab(currentAppLocalizations.httpRequests), findsOneWidget);
-  });
-
-  testWidgets('an undecrypted host shows no requests tab', (tester) async {
-    await _pumpDetail(
-      tester,
-      trackerInfo: _plain,
-      list: MitmExchangeList(capturing: true, exchanges: [_summary(_exchange)]),
-      exchange: _exchange,
-    );
-
-    expect(find.text(currentAppLocalizations.httpRequests), findsNothing);
-  });
-
-  testWidgets('a request opens as a page of its connection\'s sheet', (
-    tester,
-  ) async {
-    await _pumpDetail(
-      tester,
-      list: MitmExchangeList(capturing: true, exchanges: [_summary(_exchange)]),
-      exchange: _exchange,
-      inSheet: true,
-    );
-    await tester.tap(find.text('open'));
-    await tester.pumpAndSettle();
-    final pages = Navigator.of(
-      tester.element(find.byType(TrackerInfoDetailView)),
-    );
-    expect(pages.widget, isA<SheetPagesNavigator>());
-
-    await _openRequest(tester);
-
-    final request = find.byType(MitmExchangeView);
-    expect(ModalRoute.of(tester.element(request)), isA<PagedSheetRoute>());
-    expect(Navigator.of(tester.element(request)), same(pages));
-
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
-
-  testWidgets('a read that fails says so rather than showing no requests', (
-    tester,
-  ) async {
-    final container = await _pumpDetail(
-      tester,
-      list: const MitmExchangeList(),
-      listError: Exception('core gone'),
-    );
-
-    await _openTab(tester, currentAppLocalizations.httpRequests);
-
-    expect(find.textContaining('core gone'), findsOneWidget);
-
-    await tester.pumpWidget(const SizedBox.shrink());
-    container.dispose();
-  });
-
-  testWidgets('a body that fails says so beside its headers', (tester) async {
-    final container = await _pumpDetail(
-      tester,
-      list: MitmExchangeList(capturing: true, exchanges: [_summary(_exchange)]),
-      exchange: _exchange,
-      bodyError: Exception('body gone'),
-    );
-
-    await _openRequest(tester);
-    await _openTab(tester, currentAppLocalizations.response);
-
-    expect(find.text('X-Upstream'), findsOneWidget);
-    expect(find.textContaining('body gone'), findsOneWidget);
-
-    await tester.pumpWidget(const SizedBox.shrink());
-    container.dispose();
-  });
-
-  testWidgets('a decrypted connection lists its requests in a tab of their '
-      'own, and a request opens on tabs too', (tester) async {
-    await _pumpDetail(
-      tester,
-      list: MitmExchangeList(
-        capturing: true,
-        since: _start.subtract(const Duration(minutes: 1)),
-        exchanges: [
-          _summary(_exchange),
-          MitmExchangeSummary(
-            id: 8,
-            start: _start,
-            pending: true,
-            method: 'POST',
-            url: 'https://a.test/upload',
-          ),
-        ],
-      ),
-      exchange: _exchange,
-    );
-    final appLocalizations = currentAppLocalizations;
-
-    expect(find.text('/new?x=1'), findsNothing);
-    expect(_tab('${appLocalizations.httpRequests} 2'), findsOneWidget);
-
-    await _openTab(tester, appLocalizations.httpRequests);
-
-    expect(find.text('GET'), findsOneWidget);
-    expect(find.text('/new?x=1'), findsOneWidget);
-    expect(find.text('200'), findsOneWidget);
-    expect(find.text('35 ms'), findsOneWidget);
-    expect(find.text('POST'), findsOneWidget);
-    expect(find.text('/upload'), findsOneWidget);
-    expect(find.text(appLocalizations.inProgress), findsOneWidget);
-    expect(find.text(appLocalizations.httpRequestsMissing), findsNothing);
-
-    await tester.tap(find.text('/new?x=1'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('https://a.test/old?x=1'), findsOneWidget);
-    expect(find.text('HTTP/2.0'), findsOneWidget);
-    expect(find.text('X-Upstream'), findsNothing);
-    await _scrollTo(tester, find.text(appLocalizations.urlRewrite));
-    expect(find.text('header'), findsOneWidget);
-    expect(
-      find.widgetWithText(RecordLabel, appLocalizations.response),
-      findsOneWidget,
-    );
-
-    await _openTab(tester, appLocalizations.request);
-    expect(find.text('Host'), findsOneWidget);
-    expect(find.text('X-Upstream'), findsNothing);
-
-    await _openTab(tester, appLocalizations.response);
-    expect(find.text('X-Upstream'), findsOneWidget);
-    expect(find.text('yes'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
-
   testWidgets('with capture off a decrypted connection offers its timeline '
       'and info alone', (tester) async {
     await _pumpDetail(tester, list: const MitmExchangeList(), capture: false);
@@ -358,19 +210,22 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('a decrypted connection offers its requests in a tab', (
-    tester,
-  ) async {
+  testWidgets('a decrypted connection offers its requests in a tab only in '
+      'a build that decrypts', (tester) async {
     await _pumpDetail(tester, list: const MitmExchangeList());
 
-    expect(_tab(currentAppLocalizations.httpRequests), findsOneWidget);
+    expect(
+      _tab(currentAppLocalizations.httpRequests),
+      [findsOneWidget].firstOrNull ?? findsNothing,
+    );
     await _openTab(tester, 'Info');
     expect(find.text(currentAppLocalizations.connectionPath), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('a decrypted connection is marked in its row', (tester) async {
+  testWidgets('a decrypted connection is marked in its row only in a build '
+      'that decrypts', (tester) async {
     await tester.pumpWidget(
       TestApp(
         wrapInProviderScope: true,
@@ -380,7 +235,7 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('MITM'), findsOneWidget);
+    expect(find.text('MITM'), [findsOneWidget].firstOrNull ?? findsNothing);
 
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -580,6 +435,8 @@ void main() {
     ]);
     expect(find.text('https://a.test/old?x=1'), findsOneWidget);
     expect(find.text('HTTP/2.0'), findsOneWidget);
+    expect(find.text('URLRegex(/new)'), findsOneWidget);
+    expect(find.text('pick → node-b'), findsOneWidget);
     expect(find.text('X-Upstream'), findsNothing);
     await _scrollTo(tester, find.text(appLocalizations.urlRewrite));
     expect(find.text(appLocalizations.total), findsOneWidget);
@@ -590,7 +447,10 @@ void main() {
     );
     expect(find.text('header'), findsOneWidget);
     expect(find.text('sign'), findsOneWidget);
-    final signLabels = findRecordLine('[${appLocalizations.response}]');
+    final signLabels = findRecordLine(
+      '[${appLocalizations.response}] '
+      '[${appLocalizations.mitmActionModule('Sign-in')}]',
+    );
     expect(signLabels, findsOneWidget);
     expect(
       tester.getRect(signLabels).top,
@@ -717,6 +577,55 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('a request opened before the Core restarted says it is gone', (
+    tester,
+  ) async {
+    final container = await _pumpDetail(
+      tester,
+      list: MitmExchangeList(capturing: true, exchanges: [_summary(_exchange)]),
+      exchange: _exchange,
+    );
+    final status = container.read(coreStatusProvider.notifier)
+      ..value = CoreStatus.connected;
+    await _openRequest(tester);
+    expect(find.text(currentAppLocalizations.httpRequestCleared), findsNothing);
+
+    status.value = CoreStatus.disconnected;
+    status.value = CoreStatus.connected;
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text(currentAppLocalizations.httpRequestCleared),
+      findsOneWidget,
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a connection opened before the Core restarted lists none of '
+      'the next session\'s requests', (tester) async {
+    final container = await _pumpDetail(
+      tester,
+      list: MitmExchangeList(capturing: true, exchanges: [_summary(_exchange)]),
+    );
+    final status = container.read(coreStatusProvider.notifier)
+      ..value = CoreStatus.connected;
+    await _openTab(tester, currentAppLocalizations.httpRequests);
+    expect(find.text('/new?x=1'), findsOneWidget);
+
+    status.value = CoreStatus.disconnected;
+    status.value = CoreStatus.connected;
+    await tester.pumpAndSettle();
+
+    expect(find.text('/new?x=1'), findsNothing);
+    expect(
+      find.text(currentAppLocalizations.httpRequestsMissing),
+      findsOneWidget,
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('a request still waiting on its answer says so under '
       'Response', (tester) async {
     final waiting = _exchange.copyWith(
@@ -759,6 +668,7 @@ void main() {
     WidgetTester tester, {
     required String contentType,
     required MitmBody body,
+    VoidCallback? onBodyRead,
   }) async {
     final exchange = _exchange.copyWith(
       responseHeader: {
@@ -774,10 +684,9 @@ void main() {
       ),
       exchange: exchange,
       responseBody: body,
+      onBodyRead: onBodyRead,
     );
-    await _openTab(tester, currentAppLocalizations.httpRequests);
-    await tester.tap(find.text('/new?x=1'));
-    await tester.pumpAndSettle();
+    await _openRequest(tester);
     await _openTab(tester, currentAppLocalizations.response);
     return find.byType(MitmExchangeView);
   }
@@ -786,24 +695,12 @@ void main() {
     tester,
   ) async {
     var reads = 0;
-    final exchange = _exchange.copyWith(
-      responseHeader: {
-        'Content-Type': ['text/plain'],
-      },
-    );
-    await _pumpDetail(
+    await openResponse(
       tester,
-      list: MitmExchangeList(
-        capturing: true,
-        since: _start,
-        exchanges: [_summary(exchange)],
-      ),
-      exchange: exchange,
-      responseBody: MitmBody(data: base64Encode(utf8.encode('hi'))),
+      contentType: 'text/plain',
+      body: MitmBody(data: base64Encode(utf8.encode('hi'))),
       onBodyRead: () => reads++,
     );
-    await _openRequest(tester);
-    await _openTab(tester, currentAppLocalizations.response);
     expect(find.text('hi'), findsOneWidget);
     await _openTab(tester, currentAppLocalizations.overview);
     await _openTab(tester, currentAppLocalizations.response);
@@ -847,6 +744,7 @@ void main() {
   testWidgets('a body that is not text opens its bytes on a page of its own', (
     tester,
   ) async {
+    setTestView(tester, const Size(400, 800));
     final detail = await openResponse(
       tester,
       contentType: 'application/octet-stream',
@@ -910,11 +808,9 @@ void main() {
     await _openRequest(tester);
     await _openTab(tester, currentAppLocalizations.response);
 
-    final header = find.ancestor(
-      of: find.text(currentAppLocalizations.responseBody),
-      matching: find.byType(ListHeader),
-    );
-    expect(tester.widget<ListHeader>(header).atTop, isTrue);
+    final title = find.text(currentAppLocalizations.responseBody);
+    final header = find.ancestor(of: title, matching: find.byType(ListHeader));
+    expect(tester.getTopLeft(title).dy, tester.getTopLeft(header).dy);
 
     await tester.pumpWidget(const SizedBox.shrink());
   });

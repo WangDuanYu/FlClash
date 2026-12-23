@@ -1,6 +1,8 @@
-import 'package:fl_clash/common/compute.dart';
+import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
+import 'package:freezed_annotation/freezed_annotation.dart'
+    show EqualUnmodifiableListView;
 import 'package:test/test.dart';
 
 void main() {
@@ -272,7 +274,8 @@ void main() {
         defaultTestUrl: 'http://test.com',
       );
       final names = result[0].all.map((p) => p.name).toList();
-      expect(names.indexOf('proxy-b'), lessThan(names.indexOf('proxy-a')));
+      expect(names, ['proxy-b', 'proxy-a', 'proxy-c']);
+      expect(result[0].all, isA<EqualUnmodifiableListView<Proxy>>());
     });
 
     test('preserves group count in result', () {
@@ -292,141 +295,6 @@ void main() {
         defaultTestUrl: '',
       );
       expect(result.length, 2);
-    });
-
-    test('sorting nodes never reorders the groups themselves', () {
-      final multiGroups = [
-        const Group(
-          name: 'z-group',
-          type: GroupType.Selector,
-          all: [
-            Proxy(name: 'z-b', type: 'ss'),
-            Proxy(name: 'z-a', type: 'ss'),
-          ],
-        ),
-        const Group(
-          name: 'a-group',
-          type: GroupType.Selector,
-          all: [Proxy(name: 'a-1', type: 'ss')],
-        ),
-      ];
-      for (final sortType in [ProxiesSortType.name, ProxiesSortType.delay]) {
-        final result = computeSort(
-          groups: multiGroups,
-          sortType: sortType,
-          delayMap: delayMap,
-          selectedMap: {},
-          defaultTestUrl: 'http://test.com',
-        );
-        expect(result.map((group) => group.name).toList(), [
-          'z-group',
-          'a-group',
-        ]);
-      }
-    });
-  });
-
-  group('flatLeafNodes', () {
-    List<Group> groupsOf(List<List<String>> members) => [
-      for (var i = 0; i < members.length; i++)
-        Group(
-          name: 'G$i',
-          type: GroupType.Selector,
-          testUrl: 'http://test.com',
-          all: [for (final name in members[i]) Proxy(name: name, type: 'ss')],
-        ),
-    ];
-
-    List<String> flatNames(
-      List<Group> groups, {
-      ProxiesSortType sortType = ProxiesSortType.none,
-      DelayMap delayMap = const {},
-    }) => flatLeafNodes(
-      groups: groups,
-      groupNames: {for (final group in groups) group.name},
-      sortType: sortType,
-      delayMap: delayMap,
-      selectedMap: {},
-      defaultTestUrl: 'http://test.com',
-    ).map((entry) => entry.proxy.name).toList();
-
-    test('deduplicates by name and keeps the first group', () {
-      final groups = groupsOf([
-        ['leaf-b', 'G1'],
-        ['leaf-a', 'leaf-b'],
-      ]);
-      final result = flatLeafNodes(
-        groups: groups,
-        groupNames: {for (final group in groups) group.name},
-        sortType: ProxiesSortType.none,
-        delayMap: {},
-        selectedMap: {},
-        defaultTestUrl: 'http://test.com',
-      );
-      expect(result.map((entry) => entry.proxy.name).toList(), [
-        'leaf-b',
-        'leaf-a',
-      ]);
-      expect(result.map((entry) => entry.group.name).toList(), ['G0', 'G1']);
-    });
-
-    test('skips members that are group names', () {
-      final groups = groupsOf([
-        ['G1', 'leaf'],
-        ['leaf'],
-      ]);
-      expect(flatNames(groups), ['leaf']);
-    });
-
-    test('skips the built-in outbounds', () {
-      final groups = groupsOf([
-        ['REJECT', 'DIRECT', 'real'],
-        ['REJECT-DROP', 'PASS'],
-      ]);
-      expect(flatNames(groups), ['real']);
-    });
-
-    test('countLeafNodes matches the flat list', () {
-      final groups = groupsOf([
-        ['REJECT', 'leaf-a', 'G1'],
-        ['leaf-a', 'leaf-b'],
-      ]);
-      expect(
-        countLeafNodes(
-          groups: groups,
-          groupNames: {for (final group in groups) group.name},
-        ),
-        2,
-      );
-    });
-
-    test('name sorts the flat list alphabetically', () {
-      final groups = groupsOf([
-        ['zebra', 'apple'],
-        ['mango'],
-      ]);
-      expect(flatNames(groups, sortType: ProxiesSortType.name), [
-        'apple',
-        'mango',
-        'zebra',
-      ]);
-    });
-
-    test('delay sorts the flat list by delay state', () {
-      final groups = groupsOf([
-        ['slow', 'fast'],
-        ['untested'],
-      ]);
-      expect(
-        flatNames(
-          groups,
-          sortType: ProxiesSortType.delay,
-          delayMap: {
-            'http://test.com': {'slow': 200, 'fast': 50},
-          },
-        ),
-        ['fast', 'slow', 'untested'],
-      );
     });
   });
 
@@ -524,6 +392,16 @@ void main() {
       ]);
     });
 
+    test('hands back the group itself when it hides nothing', () {
+      final groups = hide(
+        groups: [group],
+        delayMap: {
+          defaultTestUrl: {'fast': 120},
+        },
+      );
+      expect(groups.single, same(group));
+    });
+
     test('keeps a timed-out proxy while it is the selected one', () {
       final groups = hide(
         groups: [group],
@@ -568,6 +446,29 @@ void main() {
       ]);
     });
 
+    test('keeps a nested group even when delayMap times out its name', () {
+      const parent = Group(
+        name: 'sel',
+        type: GroupType.Selector,
+        all: [
+          Proxy(name: 'slow', type: 'ss'),
+          Proxy(name: 'nested', type: 'Selector'),
+        ],
+      );
+      const nested = Group(
+        name: 'nested',
+        type: GroupType.Selector,
+        all: [Proxy(name: 'leaf', type: 'ss')],
+      );
+      final groups = hide(
+        groups: [parent, nested],
+        delayMap: {
+          defaultTestUrl: {'slow': -1, 'nested': -1},
+        },
+      );
+      expect(groups.first.all.map((proxy) => proxy.name), ['nested']);
+    });
+
     test("reads a group's own test url", () {
       const withTestUrl = Group(
         name: 'sel',
@@ -595,6 +496,30 @@ void main() {
           },
         ).single.all.map((proxy) => proxy.name),
         ['fast'],
+      );
+    });
+
+    test('keeps the whole group when every proxy timed out', () {
+      final groups = hide(
+        groups: [group],
+        delayMap: {
+          defaultTestUrl: {'fast': -1, 'slow': -1, 'untested': -1},
+        },
+      );
+      expect(groups.single, same(group));
+    });
+
+    test('returns the input list when delayMap has no timed-out entries', () {
+      final input = [group];
+      expect(hide(groups: input, delayMap: const {}), same(input));
+      expect(
+        hide(
+          groups: input,
+          delayMap: const {
+            defaultTestUrl: {'fast': 40, 'slow': 80},
+          },
+        ),
+        same(input),
       );
     });
   });

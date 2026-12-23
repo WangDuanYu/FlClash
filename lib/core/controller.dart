@@ -1,21 +1,23 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
-import 'package:archive/archive.dart';
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/core/api/channels/unix_socket_channel.dart';
+import 'package:fl_clash/core/api/core_client.dart';
+import 'package:fl_clash/core/api/rpc_core_api.dart';
 import 'package:fl_clash/core/core.dart';
-import 'package:fl_clash/core/interface.dart';
-import 'package:fl_clash/core/spill.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/app.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:fl_clash/plugins/service.dart';
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:path/path.dart';
 
-/// Every [CoreHandlerInterface] method passes through unless redeclared here.
-extension type CoreController._(CoreHandlerInterface _interface)
-    implements CoreHandlerInterface {
+/// The lifecycle of the Core and its [api], with the few operations that
+/// compose several calls or turn app models into API arguments.
+extension type CoreController._(CoreBackend _backend) implements CoreBackend {
   static CoreController? _instance;
 
   factory CoreController() {
@@ -25,20 +27,10 @@ extension type CoreController._(CoreHandlerInterface _interface)
   }
 
   @visibleForTesting
-  factory CoreController.test(CoreHandlerInterface interface) {
-    return _instance = CoreController._(interface);
-  }
-
-  @visibleForTesting
-  CoreController.scoped(this._interface);
-
-  @visibleForTesting
-  static void resetInstance() {
-    _instance = null;
-  }
+  CoreController.scoped(this._backend);
 
   static Future<void> ensureHomeDir() async {
-    final homePath = await appPath.homeDirPath;
+    final homePath = await appPath.coreHomeDirPath;
     final homeDir = Directory(homePath);
     final isExists = await homeDir.exists();
     if (!isExists) {
@@ -48,8 +40,8 @@ extension type CoreController._(CoreHandlerInterface _interface)
   }
 
   static Future<void> initGeo() async {
-    final homePath = await appPath.homeDirPath;
-    const geoFileNameList = [MMDB, GEOIP, GEOSITE, ASN];
+    final homePath = await appPath.coreHomeDirPath;
+    const geoFileNameList = [MMDB, GEOSITE];
     try {
       for (final geoFileName in geoFileNameList) {
         final geoFile = File(join(homePath, geoFileName));
@@ -59,7 +51,7 @@ extension type CoreController._(CoreHandlerInterface _interface)
         }
         final asset = 'assets/data/$geoFileName';
         // rootBundle inflates the asset on the platform thread, which Android
-        // shares with the UI: the four files stall frames for over 100 ms.
+        // shares with the UI: the files stall frames for over 100 ms.
         if (app case final app?) {
           await app.extractAsset(asset, geoFile.path);
           continue;
@@ -77,97 +69,270 @@ extension type CoreController._(CoreHandlerInterface _interface)
     }
   }
 
-  /// Bundled zashboard panel, served by the external controller at /ui.
-  static const zashboardVersion = '3.30.0';
-  static const _zashboardAsset = 'assets/data/zashboard.zip';
-  static const _zashboardVersionFile = '.flclash-zashboard-version';
+  Service? get androidService => switch (_backend) {
+    final CoreLib lib => lib.androidService,
+    _ => null,
+  };
 
-  static Future<void> initZashboard() async {
-    final homePath = await appPath.homeDirPath;
-    await _initZashboardDir(Directory(join(homePath, 'ui', 'zashboard')));
-    // The extension core serves /ui from its own home in the App Group.
-    final sharedDir = await appPath.sharedIOSFlClashDirPath;
-    if (sharedDir != null) {
-      await _initZashboardDir(Directory(join(sharedDir, 'ui', 'zashboard')));
-    }
-  }
-
-  static Future<void> _initZashboardDir(Directory targetDir) async {
-    try {
-      final versionFile = File(join(targetDir.path, _zashboardVersionFile));
-      if (await versionFile.exists() &&
-          (await versionFile.readAsString()).trim() == zashboardVersion) {
-        return;
-      }
-      final data = await rootBundle.load(_zashboardAsset);
-      final List<int> bytes = data.buffer.asUint8List();
-      await extractZashboardArchive(
-        zipBytes: bytes,
-        targetDir: targetDir,
-        version: zashboardVersion,
-      );
-    } catch (e) {
-      // A failed extraction only leaves /ui empty; the core still starts.
-      commonPrint.log(
-        'Failed to initialize zashboard: $e',
-        logLevel: LogLevel.error,
-      );
-    }
-  }
-
-  /// Extracts the bundled archive into [targetDir], stripping dist/.
-  @visibleForTesting
-  static Future<void> extractZashboardArchive({
-    required List<int> zipBytes,
-    required Directory targetDir,
-    required String version,
-  }) async {
-    final archive = ZipDecoder().decodeBytes(zipBytes);
-    if (await targetDir.exists()) {
-      await targetDir.delete(recursive: true);
-    }
-    await targetDir.create(recursive: true);
-    for (final file in archive.files) {
-      if (!file.isFile) {
-        continue;
-      }
-      final outPath = _zashboardEntryPath(targetDir.path, file.name);
-      if (outPath == null) {
-        continue;
-      }
-      await Directory(dirname(outPath)).create(recursive: true);
-      await File(outPath).writeAsBytes(file.content as List<int>, flush: true);
-    }
-    await File(
-      join(targetDir.path, _zashboardVersionFile),
-    ).writeAsString(version, flush: true);
-  }
-
-  static String? _zashboardEntryPath(String targetDirPath, String name) {
-    var relative = name.replaceAll('\\', '/');
-    if (relative.startsWith('dist/')) {
-      relative = relative.substring('dist/'.length);
-    }
-    final normalized = posix.normalize(relative);
-    if (normalized.isEmpty ||
-        posix.isAbsolute(normalized) ||
-        normalized == '..' ||
-        normalized.startsWith('../')) {
-      return null;
-    }
-    final outPath = normalize(join(targetDirPath, normalized));
-    if (!isWithin(targetDirPath, outPath)) {
-      return null;
-    }
-    return outPath;
+  /// What the Core's home needs before it reads anything, whoever
+  /// runs `core.init`: on iOS the tunnel extension inits the Core
+  /// itself, before `tun.start`, and the app still owes the mirror
+  /// and the geo data.
+  static Future<void> prepareHome() async {
+    await ensureHomeDir();
+    await appPath.syncCoreFiles();
+    await initGeo();
   }
 
   Future<void> init(int version) async {
-    await ensureHomeDir();
-    await initGeo();
-    await initZashboard();
-    final homeDirPath = await appPath.homeDirPath;
-    await _interface.init(InitParams(homeDir: homeDirPath, version: version));
+    await prepareHome();
+    await api.init(home: await appPath.coreHomeDirPath, sdkInt: version);
+  }
+
+  static CoreApi? _toolApi;
+  static Future<void>? _toolInit;
+
+  /// iOS tool Core for validation/conversion with the VPN off;
+  /// elsewhere the main session. Never applies a config.
+  Future<CoreApi> get _tool async {
+    if (!system.isIOS) {
+      return api;
+    }
+    final tool = _toolApi ??= RpcCoreApi(
+      CoreClient(
+        UnixSocketFrameChannel(socketMethod: 'toolCoreSocket'),
+        connectTimeout: const Duration(seconds: 30),
+      ),
+    );
+    try {
+      await (_toolInit ??= _initTool(tool));
+    } catch (_) {
+      _toolInit = null;
+      rethrow;
+    }
+    return tool;
+  }
+
+  Future<({String coreHome, String privateHome, String toolHome})>
+  _prepareToolHome() async {
+    await prepareHome();
+    final coreHome = await appPath.coreHomeDirPath;
+    final privateHome = await appPath.homeDirPath;
+    // Own home: two Cores on one home fight over its stores.
+    final toolHome = Directory(join(coreHome, 'tool-home'));
+    await toolHome.create(recursive: true);
+    try {
+      await syncIOSCoreFiles(home: Directory(coreHome), coreHome: toolHome);
+      await _syncToolProviders(
+        Directory(join(coreHome, providersDirectoryName)),
+        Directory(join(toolHome.path, providersDirectoryName)),
+      );
+      if (await File(join(coreHome, mitmDirectoryName, 'ca.crt')).exists()) {
+        await _copyMitmHome(coreHome, toolHome.path);
+      } else {
+        await _copyMitmHome(toolHome.path, coreHome);
+      }
+    } catch (error) {
+      debugPrint('failed to sync tool core files: $error');
+    }
+    return (
+      coreHome: coreHome,
+      privateHome: privateHome,
+      toolHome: toolHome.path,
+    );
+  }
+
+  Future<void> _syncToolProviders(Directory source, Directory target) async {
+    if (!await source.exists()) {
+      return;
+    }
+    await target.create(recursive: true);
+    await for (final entity in source.list()) {
+      final destination = join(target.path, basename(entity.path));
+      if (entity is Directory) {
+        await _syncToolProviders(entity, Directory(destination));
+      } else if (entity is File) {
+        final existing = File(destination);
+        if (!await existing.exists() ||
+            (await entity.stat()).modified.isAfter(
+              (await existing.stat()).modified,
+            )) {
+          await entity.copy(destination);
+        }
+      }
+    }
+  }
+
+  Future<void> _initTool(CoreApi tool) async {
+    final homes = await _prepareToolHome();
+    final status = await tool.engineStatus();
+    if (status.state != EngineState.created) {
+      return;
+    }
+    await tool.init(home: homes.toolHome);
+  }
+
+  @visibleForTesting
+  static Recipe recipeForToolHome(
+    Recipe recipe, {
+    required String coreHome,
+    required String privateHome,
+    required String toolHome,
+  }) {
+    String mapPath(String path) {
+      if (isWithin(toolHome, path)) {
+        return path;
+      }
+      if (isWithin(coreHome, path)) {
+        return join(toolHome, relative(path, from: coreHome));
+      }
+      if (isWithin(privateHome, path)) {
+        return join(toolHome, relative(path, from: privateHome));
+      }
+      return path;
+    }
+
+    Object? mapValue(Object? value) => switch (value) {
+      final String text => mapPath(text),
+      final List<Object?> list => [for (final item in list) mapValue(item)],
+      final Map<Object?, Object?> map => {
+        for (final entry in map.entries) entry.key: mapValue(entry.value),
+      },
+      _ => value,
+    };
+
+    PatchCondition? mapCondition(PatchCondition? condition) => condition == null
+        ? null
+        : condition.equal
+        ? PatchCondition.equals(condition.path, mapValue(condition.value))
+        : PatchCondition.isNot(condition.path, mapValue(condition.value));
+
+    PatchEntry mapEntry(PatchEntry entry) => switch (entry.op) {
+      PatchOp.replace => PatchEntry.replace(
+        entry.path,
+        mapValue(entry.value),
+        condition: mapCondition(entry.condition),
+      ),
+      PatchOp.merge => PatchEntry.merge(
+        entry.path,
+        (mapValue(entry.value) as Map).cast<String, Object?>(),
+      ),
+      PatchOp.delete => PatchEntry.delete(
+        entry.path,
+        condition: mapCondition(entry.condition),
+      ),
+      PatchOp.fill => PatchEntry.fill(
+        entry.path,
+        condition: mapCondition(entry.condition),
+      ),
+      PatchOp.prepend => PatchEntry.prepend(
+        entry.path,
+        (mapValue(entry.value) as List).cast<Object?>(),
+      ),
+      PatchOp.append => PatchEntry.append(
+        entry.path,
+        (mapValue(entry.value) as List).cast<Object?>(),
+        condition: mapCondition(entry.condition),
+      ),
+    };
+
+    return Recipe(
+      source: mapPath(recipe.source),
+      inbounds: recipe.inbounds,
+      system: recipe.system,
+      script: recipe.script == null ? null : mapPath(recipe.script!),
+      providers: recipe.providers == null ? null : mapPath(recipe.providers!),
+      hostEffects: recipe.hostEffects,
+      patch: [
+        for (final entry in recipe.patch) mapEntry(entry),
+        ..._toolListenerPatch(recipe.patch),
+      ],
+    );
+  }
+
+  static List<PatchEntry> _toolListenerPatch(List<PatchEntry> patch) {
+    const portKeys = [
+      'mixed-port',
+      'port',
+      'socks-port',
+      'redir-port',
+      'tproxy-port',
+    ];
+    final configured = <String, int>{};
+    for (final entry in patch) {
+      if (entry.op == PatchOp.replace &&
+          entry.path.length == 1 &&
+          portKeys.contains(entry.path.single) &&
+          entry.value is int) {
+        configured[entry.path.single] = entry.value as int;
+      }
+    }
+    final reserved = configured.values
+        .where((port) => port > 0 && port <= 65535)
+        .toSet();
+    final allocated = <int>{};
+    int staggered(int port) {
+      if (port <= 0 || port > 65535) {
+        return 0;
+      }
+      var candidate = port + 10000;
+      if (candidate > 65535) {
+        candidate = port - 10000;
+      }
+      if (candidate < 1024) {
+        candidate = 1024;
+      }
+      while (reserved.contains(candidate) || allocated.contains(candidate)) {
+        candidate++;
+        if (candidate > 65535) {
+          candidate = 1024;
+        }
+      }
+      allocated.add(candidate);
+      return candidate;
+    }
+
+    return [
+      for (final key in portKeys)
+        PatchEntry.replace([key], staggered(configured[key] ?? 0)),
+      const PatchEntry.replace(['listeners'], <Object?>[]),
+      const PatchEntry.replace(['tunnels'], <Object?>[]),
+      const PatchEntry.replace(['ss-config'], ''),
+      const PatchEntry.replace(['vmess-config'], ''),
+      const PatchEntry.replace(['tuic-server', 'enable'], false),
+      const PatchEntry.replace(['dns', 'listen'], ''),
+      const PatchEntry.replace(['tun', 'enable'], false),
+      const PatchEntry.replace(['external-controller'], ''),
+      const PatchEntry.replace(['external-controller-tls'], ''),
+      const PatchEntry.replace(['external-controller-unix'], ''),
+      const PatchEntry.replace(['external-controller-pipe'], ''),
+    ];
+  }
+
+  Future<void> _rewriteToolSource(
+    String path, {
+    required String coreHome,
+    required String privateHome,
+    required String toolHome,
+  }) async {
+    final file = File(path);
+    if (!await file.exists()) {
+      return;
+    }
+    try {
+      final text = await file.readAsString();
+      final rewritten = text
+          .replaceAll(
+            RegExp('${RegExp.escape(coreHome)}/(?!tool-home/)'),
+            '$toolHome/',
+          )
+          .replaceAll('$privateHome/', '$toolHome/');
+      if (rewritten != text) {
+        await file.writeAsString(rewritten, flush: true);
+      }
+    } catch (error) {
+      debugPrint('failed to rewrite tool core source paths: $error');
+    }
   }
 
   /// An age-encrypted config is rewritten in place into its plaintext, and a
@@ -177,21 +342,22 @@ extension type CoreController._(CoreHandlerInterface _interface)
     String ageSecretKey = '',
   ]) async {
     final file = File(path);
+    await appPath.syncCoreFiles();
+    final corePath = await appPath.corePathFor(path);
     if (await file.isAgeEncrypted) {
       if (ageSecretKey.isEmpty) {
         throw const AgeSecretKeyRequiredException();
       }
-      await file.safeWriteAsString(
-        await _interface.decryptConfig(path, ageSecretKey),
-      );
+      final plain = await (await _tool).decryptConfig(corePath, ageSecretKey);
+      await file.safeWriteAsString(plain.text ?? '');
     }
-    final issue = await _interface.validateConfig(path);
+    final issue = await validateConfig(corePath);
     if (issue == null) {
       return null;
     }
     final List<Map<String, dynamic>> proxies;
     try {
-      proxies = await _interface.convertProxies(path);
+      proxies = await (await _tool).convertSubscription(corePath);
     } on Exception {
       return issue;
     }
@@ -199,109 +365,313 @@ extension type CoreController._(CoreHandlerInterface _interface)
       return issue;
     }
     await file.safeWriteAsString(await encodeYamlTask({'proxies': proxies}));
-    return _interface.validateConfig(path);
+    return validateConfig(path);
   }
 
-  Future<Map<int, String>> validateProxies(List<Map<String, dynamic>> proxies) {
-    if (proxies.isEmpty) {
-      return Future.value(const {});
+  /// Only whether the Core reads it as a config: scripts and overrides run on
+  /// a saved profile before it applies, so whether it applies is the apply's.
+  Future<String?> validateConfig(String path) async {
+    try {
+      await (await _tool).previewProfile(Recipe(source: path), document: true);
+      return null;
+    } on CoreMethodException catch (error) {
+      if (error.kind != 'rejected') rethrow;
+      return error.message;
     }
-    return _interface.validateProxies(proxies);
   }
 
-  Future<Map<int, String>> validateFilters(List<String> filters) {
+  /// The in-app Core the status card's play button drives on iOS:
+  /// applies the current profile to the tool Core and opens its
+  /// listeners, without touching the tunnel extension.
+  Future<ConfigCounts?> startAppCore({
+    required Recipe recipe,
+    required Map<String, String> selection,
+    required CoreOptionsArg options,
+  }) async {
+    final tool = await _tool;
+    final homes = await _prepareToolHome();
+    final toolRecipe = recipeForToolHome(
+      recipe,
+      coreHome: homes.coreHome,
+      privateHome: homes.privateHome,
+      toolHome: homes.toolHome,
+    );
+    await _rewriteToolSource(
+      toolRecipe.source,
+      coreHome: homes.coreHome,
+      privateHome: homes.privateHome,
+      toolHome: homes.toolHome,
+    );
+    await tool.applyConfig(
+      profile: ComposeProfile(toolRecipe),
+      selection: selection,
+      options: options,
+      host: const HostSettings(
+        externalController: '',
+        secret: '',
+        externalControllerCors: ControllerCorsArg(
+          allowOrigins: [],
+          allowPrivateNetwork: false,
+        ),
+        hostCredential: '',
+      ),
+      tailscaleInbound: const {},
+    );
+    await tool.startEngine();
+    // The config card's counts, read back from this Core while the
+    // tunnel Core is off; a failed preview only leaves them blank.
+    try {
+      final preview = await tool.previewProfile(toolRecipe);
+      return (
+        groups: preview.proxyGroups.length,
+        proxies: preview.proxies.length,
+        rules: preview.rules,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The in-app Core session, for the proxies page while the tunnel
+  /// is off; only call once the play button has it running.
+  Future<CoreApi> get appCoreApi => _tool;
+
+  Future<void> stopAppCore() async {
+    await (await _tool).stopEngine();
+  }
+
+  /// The tunnel Core must capture with the same CA and resources.
+  Future<void> syncAppCoreMitmHome() async {
+    if (!system.isIOS) {
+      return;
+    }
+    final coreHome = await appPath.coreHomeDirPath;
+    await _copyMitmHome(join(coreHome, 'tool-home'), coreHome);
+  }
+
+  /// Geo files the in-app Core refreshed live in tool-home; mirror
+  /// them back so the tunnel Core and the resources page read the
+  /// same files.
+  Future<void> syncAppCoreGeoHome() async {
+    if (!system.isIOS) {
+      return;
+    }
+    final coreHome = await appPath.coreHomeDirPath;
+    final privateHome = await appPath.homeDirPath;
+    for (final name in const [MMDB, ASN, GEOSITE]) {
+      final source = File(join(coreHome, 'tool-home', name));
+      if (!await source.exists()) {
+        continue;
+      }
+      for (final home in [coreHome, privateHome]) {
+        final destination = File(join(home, name));
+        if (!await destination.exists() ||
+            (await source.stat()).modified.isAfter(
+              (await destination.stat()).modified,
+            )) {
+          await destination.parent.create(recursive: true);
+          await source.copy(destination.path);
+        }
+      }
+    }
+  }
+
+  Future<void> _copyMitmHome(String from, String to) async {
+    final source = Directory(join(from, mitmDirectoryName));
+    if (!await source.exists()) {
+      return;
+    }
+    final target = Directory(join(to, mitmDirectoryName));
+    await target.create(recursive: true);
+    for (final name in const ['ca.crt', 'ca.key']) {
+      final file = File(join(source.path, name));
+      if (await file.exists()) {
+        await file.copy(join(target.path, name));
+      }
+    }
+    await _syncToolProviders(
+      Directory(join(source.path, mitmResourcesDirectoryName)),
+      Directory(join(target.path, mitmResourcesDirectoryName)),
+    );
+  }
+
+  Future<void> patchAppCoreMode(String mode) async {
+    await (await _tool).patchConfig(ConfigPatch(mode: mode));
+  }
+
+  /// Tool Core memory, or null while it has never started: reading
+  /// it must not start the Core just to fill the memory card.
+  Future<CoreMemoryStats?> appCoreMemoryStats() async {
+    final tool = _toolApi;
+    if (!system.isIOS || tool == null || _toolInit == null) {
+      return null;
+    }
+    try {
+      await _toolInit;
+      return await tool.getMemoryStats(view: StatsView.summary);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<int, String>> validateProxies(
+    List<Map<String, dynamic>> proxies,
+  ) async {
+    if (proxies.isEmpty) {
+      return const {};
+    }
+    return (await _tool).validateProxies(proxies);
+  }
+
+  Future<Map<int, String>> validateFilters(List<String> filters) async {
     if (filters.isEmpty) {
-      return Future.value(const {});
+      return const {};
     }
-    return _interface.validateFilters(filters);
+    return (await _tool).validateFilters(filters);
   }
 
-  Future<List<String>> encodeShareLinks(List<Map<String, dynamic>> proxies) {
+  Future<List<String>> encodeShareLinks(
+    List<Map<String, dynamic>> proxies,
+  ) async {
     if (proxies.isEmpty) {
-      return Future.value(const []);
+      return const [];
     }
-    return _interface.encodeShareLinks(proxies);
+    return (await _tool).encodeLinks(proxies);
   }
 
   Future<List<List<Map<String, dynamic>>>> decodeShareLinks(
     List<String> lines,
-  ) {
+  ) async {
     if (lines.isEmpty) {
-      return Future.value(const []);
+      return const [];
     }
-    return _interface.decodeShareLinks(lines);
+    return (await _tool).decodeLinks(lines);
   }
 
   Future<String?> validateConfigWithData(List<int> data) async {
-    final path = await appPath.tempFilePath;
+    final path = await appPath.coreTempFilePath;
     final file = File(path);
-    await file.safeWriteAsBytes(data);
     try {
-      return await _interface.validateConfig(path);
+      await file.safeWriteAsBytes(data);
+      return await validateConfig(path);
     } finally {
       await file.safeDelete();
     }
   }
 
-  Future<void> setupConfig({
-    required SetupParams params,
+  Future<List<ConfigWarning>> getConfigWarnings() async {
+    final warnings = await api.lastWarnings();
+    return warnings.map(warningOf).toList();
+  }
+
+  /// Throws what the apply threw. A preload that failed beside an apply that
+  /// took is returned with its result, so the caller settles the apply first.
+  Future<({ConfigApplyResult result, (Object, StackTrace)? preloadFailure})>
+  setupConfig({
+    required ApplyProfile profile,
+    required Map<String, String> selection,
+    required CoreOptions options,
+    required HostSettings host,
+    required TailscaleInbound tailscaleInbound,
     Future<void> Function()? preloadInvoke,
+    int? generation,
   }) async {
-    // The tunnel reads the shared state when it starts, so the new config must be applied before the preload starts it.
-    await _interface.setupConfig(params);
-    await appPath.syncSharedIOSFiles();
-    await preloadInvoke?.call();
+    await appPath.syncCoreFiles();
+    final apply = api.applyConfig(
+      profile: profile,
+      selection: selection,
+      options: coreOptionsArgOf(options),
+      host: host,
+      tailscaleInbound: tailscaleInbound.toJson(),
+      generation: generation,
+    );
+    try {
+      final (result, _) = await (
+        apply,
+        preloadInvoke?.call() ?? Future<void>.value(),
+      ).wait;
+      await saveApplyPayload(
+        profile: profile,
+        selection: selection,
+        options: options,
+        host: host,
+        tailscaleInbound: tailscaleInbound,
+      );
+      return (result: result, preloadFailure: null);
+    } on ParallelWaitError<Object?, (AsyncError?, AsyncError?)> catch (error) {
+      final (applyError, preloadError) = error.errors;
+      if (applyError == null) {
+        final (result, _) = error.values as (ConfigApplyResult?, void);
+        await saveApplyPayload(
+          profile: profile,
+          selection: selection,
+          options: options,
+          host: host,
+          tailscaleInbound: tailscaleInbound,
+        );
+        return (
+          result: result!,
+          preloadFailure: (preloadError!.error, preloadError.stackTrace),
+        );
+      }
+      if (preloadError != null) {
+        commonPrint.log(
+          'preload failed alongside config apply: ${compactError(preloadError.error)}',
+          logLevel: coreFailureLogLevel(preloadError.error),
+        );
+      }
+      Error.throwWithStackTrace(applyError.error, applyError.stackTrace);
+    }
   }
 
-  Future<List<Group>> getProxiesGroups({
-    required ProxiesSortType sortType,
-    required DelayMap delayMap,
-    required Map<String, String> selectedMap,
-    required String defaultTestUrl,
-    required Mode mode,
+  /// The extension applies this when the system starts the tunnel with
+  /// no app to apply it; credentials stay out, so the controller and
+  /// the loopback login wait for the app.
+  Future<void> saveApplyPayload({
+    required ApplyProfile profile,
+    required Map<String, String> selection,
+    required CoreOptions options,
+    required HostSettings host,
+    required TailscaleInbound tailscaleInbound,
   }) async {
-    final proxiesData = await _interface.getProxies();
-    return toGroupsTask(
-      ComputeGroupsState(
-        proxiesData: proxiesData,
-        sortType: sortType,
-        delayMap: delayMap,
-        selectedMap: selectedMap,
-        defaultTestUrl: defaultTestUrl,
-        mode: mode,
-      ),
-    );
+    if (!system.isIOS) {
+      return;
+    }
+    try {
+      final (kind, fields) = profile.source;
+      final payload = {
+        'source': {
+          kind: {
+            ...fields,
+            'selection': selection,
+            'options': coreOptionsArgOf(options).toJson(),
+            'host': {
+              'externalController': '',
+              'secret': '',
+              'externalControllerCors': host.externalControllerCors.toJson(),
+              'hostCredential': '',
+            },
+            'tailscaleInbound': tailscaleInbound.toJson(),
+          },
+        },
+      };
+      final home = await appPath.coreHomeDirPath;
+      final target = File(join(home, 'apply_payload.json'));
+      final partial = File(join(home, 'apply_payload.json.tmp'));
+      await partial.writeAsString(jsonEncode(payload), flush: true);
+      await partial.rename(target.path);
+    } catch (error) {
+      debugPrint('failed to save iOS apply payload: $error');
+    }
   }
 
-  Future<Map<String, dynamic>> readConfig(int id) async {
-    final path = await appPath.getProfilePath(id.toString());
-    final data = await _interface.readConfig(path);
-    data['rules'] = data['rule'];
-    data.remove('rule');
-    return data;
-  }
+  Future<int> updateConfig(ConfigPatch patch, {int? generation}) =>
+      api.patchConfig(patch, generation: generation);
 
-  Future<Map<String, dynamic>> getProfileOutbounds(int id) async {
-    return _interface.getProfileOutbounds(
-      await appPath.getProfilePath(id.toString()),
-    );
-  }
-
-  Future<String> buildProfile(SetupBase base) async {
-    return readSpilledText(await _interface.buildProfile(base));
-  }
-
-  Future<String?> getProfileMatchTarget(int id) async {
-    final path = await appPath.getProfilePath(id.toString());
-    return lastMatchTarget((await _interface.getProfileBase(path)).matchRules);
-  }
-
-  Future<({ProfileBase base, String path})> getProfileBase(int id) async {
-    final path = await appPath.getProfilePath(id.toString());
-    final base = await _interface.getProfileBase(path);
-    final config = Map<String, dynamic>.from(base.config)..remove('rule');
-    return (base: base.copyWith(config: config), path: path);
-  }
+  Future<ProfilePreview> previewProfile(
+    Recipe recipe, {
+    bool document = false,
+  }) => api.previewProfile(recipe, document: document);
 }
 
 final coreController = CoreController();

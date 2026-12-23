@@ -22,6 +22,7 @@ void main() {
       final first = Profile(
         id: 1,
         label: 'First',
+        overrides: const ProfileOverrides(tailscaleDialerProxy: 'X'),
         currentGroupName: 'Selector',
         url: 'https://first.example',
         lastUpdateDate: DateTime(2026, 1, 2),
@@ -441,10 +442,6 @@ void main() {
         ruleSet.copyWith(profileId: profile.id),
       ]);
       expect(
-        await database.rulesDao.profileRulesCount(profile.id).getSingle(),
-        2,
-      );
-      expect(
         (await database.rulesDao.queryAddedRules(profile.id).get()).map(
           (rule) => rule.id,
         ),
@@ -544,8 +541,8 @@ void main() {
     await database.rulesDao.delRules(rules.map((rule) => rule.id));
 
     expect(
-      await database.rulesDao.profileRulesCount(profile.id).getSingle(),
-      0,
+      await database.rulesDao.queryProfileRules(profile.id).get(),
+      isEmpty,
     );
   });
 
@@ -623,19 +620,18 @@ void main() {
 
       for (final isOverride in [false, true]) {
         await database.restore(
-          const [
-            Profile(id: 1, autoUpdateDuration: Duration.zero),
-            Profile(id: 2, autoUpdateDuration: Duration.zero),
-          ],
-          const [],
-          const [],
-          const [],
-          const [],
-          customProxies: const [home, work],
-          proxyDialers: const [
-            ...dialers,
-            ProxyDialer(profileId: 99, proxyId: 30, target: 'Orphan'),
-          ],
+          const DatabaseSnapshot(
+            complete: true,
+            profiles: [
+              Profile(id: 1, autoUpdateDuration: Duration.zero),
+              Profile(id: 2, autoUpdateDuration: Duration.zero),
+            ],
+            customProxies: [home, work],
+            proxyDialers: [
+              ...dialers,
+              ProxyDialer(profileId: 99, proxyId: 30, target: 'Orphan'),
+            ],
+          ),
           isOverride: isOverride,
         );
 
@@ -812,17 +808,29 @@ void main() {
 
     for (final isOverride in [false, true]) {
       await database.restore(
-        [profile],
-        const [],
-        [rule, orphan],
-        const [
-          DisabledRule(profileId: 1, ruleId: 404),
-          DisabledRule(profileId: 99, ruleId: 10),
-        ],
-        const [
-          ProxyGroup(id: 1, profileId: 1, name: 'A', type: GroupType.Selector),
-          ProxyGroup(id: 2, profileId: 99, name: 'B', type: GroupType.Selector),
-        ],
+        const DatabaseSnapshot(
+          complete: true,
+          profiles: [profile],
+          rules: [rule, orphan],
+          disabledRules: [
+            DisabledRule(profileId: 1, ruleId: 404),
+            DisabledRule(profileId: 99, ruleId: 10),
+          ],
+          proxyGroups: [
+            ProxyGroup(
+              id: 1,
+              profileId: 1,
+              name: 'A',
+              type: GroupType.Selector,
+            ),
+            ProxyGroup(
+              id: 2,
+              profileId: 99,
+              name: 'B',
+              type: GroupType.Selector,
+            ),
+          ],
+        ),
         isOverride: isOverride,
       );
 
@@ -845,11 +853,11 @@ void main() {
         ruleTarget: 'DIRECT',
       );
       await database.restore(
-        [profile],
-        const [],
-        [stale],
-        const [],
-        const [],
+        const DatabaseSnapshot(
+          complete: true,
+          profiles: [profile],
+          rules: [stale],
+        ),
         isOverride: true,
       );
 
@@ -863,17 +871,13 @@ void main() {
         ),
       );
       await database.restore(
-        [profile],
-        const [],
-        rules,
-        const [],
-        const [],
+        DatabaseSnapshot(complete: true, profiles: [profile], rules: rules),
         isOverride: true,
       );
 
       expect(
-        await database.rulesDao.profileRulesCount(profile.id).getSingle(),
-        rules.length,
+        await database.rulesDao.queryProfileRules(profile.id).get(),
+        hasLength(rules.length),
       );
       expect(await database.rules.count.getSingle(), rules.length);
     },
@@ -895,9 +899,15 @@ void main() {
         name: 'Kept',
         type: GroupType.Selector,
       );
-      await database.restore([keptProfile], const [], [keptRule], const [], [
-        keptGroup,
-      ], isOverride: true);
+      await database.restore(
+        const DatabaseSnapshot(
+          complete: true,
+          profiles: [keptProfile],
+          rules: [keptRule],
+          proxyGroups: [keptGroup],
+        ),
+        isOverride: true,
+      );
 
       const backupProfile = Profile(id: 2, autoUpdateDuration: Duration.zero);
       const backupGroup = ProxyGroup(
@@ -907,11 +917,11 @@ void main() {
         type: GroupType.Selector,
       );
       await database.restore(
-        [backupProfile],
-        const [],
-        const [],
-        const [],
-        [backupGroup],
+        const DatabaseSnapshot(
+          complete: true,
+          profiles: [backupProfile],
+          proxyGroups: [backupGroup],
+        ),
       );
 
       expect(
@@ -940,11 +950,11 @@ void main() {
         ruleTarget: 'DIRECT',
       );
       await database.restore(
-        [profile],
-        const [],
-        [rule],
-        const [],
-        const [],
+        const DatabaseSnapshot(
+          complete: true,
+          profiles: [profile],
+          rules: [rule],
+        ),
         isOverride: true,
       );
 
@@ -954,7 +964,9 @@ void main() {
         name: 'Group',
         type: GroupType.Selector,
       );
-      await database.restore(const [], const [], const [], const [], [group]);
+      await database.restore(
+        const DatabaseSnapshot(complete: true, proxyGroups: [group]),
+      );
 
       expect(
         (await database.rulesDao.queryProfileRules(1).get()).single.id,
@@ -1004,12 +1016,7 @@ void main() {
     );
 
     await database.restore(
-      const [],
-      const [],
-      const [],
-      const [],
-      const [],
-      clashProviders: const [rules],
+      const DatabaseSnapshot(complete: true, clashProviders: [rules]),
       isOverride: true,
     );
     expect(await database.clashProvidersDao.query().get(), [rules]);
@@ -1042,11 +1049,14 @@ void main() {
     );
 
     await database.restore(
-      [profile],
-      [script],
-      [global, rule],
-      const [DisabledRule(profileId: 1, ruleId: 45)],
-      [group],
+      DatabaseSnapshot(
+        complete: true,
+        profiles: [profile],
+        scripts: [script],
+        rules: [global, rule],
+        disabledRules: const [DisabledRule(profileId: 1, ruleId: 45)],
+        proxyGroups: [group],
+      ),
       isOverride: true,
     );
     expect(await database.profilesDao.query().get(), [
@@ -1134,13 +1144,13 @@ void main() {
     const maxAge = Duration(days: 3);
     const stale = IpQuality(
       ip: '203.0.113.1',
-      source: IpQualitySource.ipLocate,
       type: IpType.hosting,
+      reports: [],
     );
     const current = IpQuality(
       ip: '203.0.113.2',
-      source: IpQualitySource.ipLocate,
       type: IpType.residential,
+      reports: [IpSourceReport(source: IpQualitySource.ipLocate, tor: false)],
       organization: 'Example Broadband',
       asn: 64500,
     );
@@ -1160,234 +1170,5 @@ void main() {
     final record = await database.ipQualitiesDao.fresh(current.ip, maxAge);
     expect(record?.quality, current);
     expect(await database.ipQualities.count.getSingle(), 1);
-  });
-
-  test(
-    'traffic statistics DAO totals, splits, rules, rankings and trends',
-    () async {
-      final dao = database.trafficStatisticsDao;
-      final day = DateTime(2026, 11, 19);
-      TrafficStatisticsCompanion row({
-        required String id,
-        required String host,
-        String process = '',
-        required String proxy,
-        String? node,
-        bool direct = false,
-        required String rule,
-        String rulePayload = '',
-        required int upload,
-        required int download,
-        required DateTime endedAt,
-        String profileLabel = 'Home',
-      }) {
-        return TrafficStatisticsCompanion.insert(
-          connectionId: id,
-          host: host,
-          process: process,
-          proxy: proxy,
-          node: Value(node),
-          direct: direct,
-          rule: rule,
-          rulePayload: rulePayload,
-          upload: upload,
-          download: download,
-          startedAt: endedAt.subtract(const Duration(seconds: 30)),
-          endedAt: endedAt,
-          profileId: 1,
-          profileLabel: profileLabel,
-        );
-      }
-
-      await dao.recordClosed([
-        row(
-          id: 'a',
-          host: 'example.com',
-          process: 'Safari',
-          proxy: 'Node-A',
-          node: 'HK-01',
-          rule: 'RULE-SET',
-          rulePayload: 'ads',
-          upload: 100,
-          download: 900,
-          endedAt: day.add(const Duration(hours: 10, minutes: 15)),
-        ),
-        row(
-          id: 'b',
-          host: 'example.com',
-          process: 'Safari',
-          proxy: 'Node-A',
-          node: 'HK-01',
-          rule: 'RULE-SET',
-          rulePayload: 'ads',
-          upload: 50,
-          download: 150,
-          endedAt: day.add(const Duration(hours: 10, minutes: 45)),
-        ),
-        row(
-          id: 'c',
-          host: '203.0.113.9',
-          proxy: 'DIRECT',
-          node: 'DIRECT',
-          direct: true,
-          rule: 'DIRECT',
-          upload: 10,
-          download: 40,
-          endedAt: day.add(const Duration(hours: 11, minutes: 5)),
-        ),
-        row(
-          id: 'd',
-          host: 'other.example',
-          process: 'Mail',
-          proxy: 'Node-B',
-          node: 'JP-02',
-          rule: 'GEOIP',
-          rulePayload: 'CN',
-          upload: 200,
-          download: 800,
-          endedAt: day.add(const Duration(days: 1, hours: 9)),
-        ),
-      ]);
-
-      final start = day;
-      final end = day.add(const Duration(days: 1));
-      final totals = await dao.totals(start, end);
-      expect(totals.count, 3);
-      expect(totals.upload, 160);
-      expect(totals.download, 1090);
-      expect(totals.directUpload, 10);
-      expect(totals.directDownload, 40);
-
-      final hits = await dao.ruleHits(start, end);
-      expect(hits.map((hit) => (hit.label, hit.hits)), [
-        ('ads', 2),
-        ('DIRECT', 1),
-      ]);
-      expect(hits.first.bytes, 1200);
-      expect(hits.first.ruleType, 'RULE-SET');
-
-      final domains = await dao.rankBy(
-        TrafficStatisticsRankBy.domain,
-        start,
-        end,
-      );
-      expect(domains.map((rank) => (rank.label, rank.bytes)), [
-        ('example.com', 1200),
-        ('203.0.113.9', 50),
-      ]);
-      final processes = await dao.rankBy(
-        TrafficStatisticsRankBy.process,
-        start,
-        end,
-      );
-      expect(processes.map((rank) => rank.label), ['Safari']);
-      final policies = await dao.rankBy(
-        TrafficStatisticsRankBy.policy,
-        start,
-        end,
-      );
-      expect(policies.map((rank) => rank.label), ['Node-A']);
-      final nodes = await dao.rankBy(TrafficStatisticsRankBy.node, start, end);
-      expect(nodes.map((rank) => (rank.label, rank.bytes)), [('HK-01', 1200)]);
-      final profiles = await dao.rankBy(
-        TrafficStatisticsRankBy.profile,
-        start,
-        end,
-      );
-      expect(profiles.single.label, 'Home');
-      expect(profiles.single.bytes, 1250);
-
-      final hourly = await dao.trend(start, end, hourly: true);
-      expect(hourly.map((bucket) => (bucket.start.hour, bucket.download)), [
-        (10, 1050),
-        (11, 40),
-      ]);
-      final daily = await dao.trend(
-        start,
-        end.add(const Duration(days: 1)),
-        hourly: false,
-      );
-      expect(daily.map((bucket) => bucket.download), [1090, 800]);
-      final twoDayNodes = await dao.rankBy(
-        TrafficStatisticsRankBy.node,
-        start,
-        end.add(const Duration(days: 1)),
-      );
-      expect(twoDayNodes.map((rank) => (rank.label, rank.bytes)), [
-        ('HK-01', 1200),
-        ('JP-02', 1000),
-      ]);
-    },
-  );
-
-  test('traffic statistics DAO prunes rows older than the retention', () async {
-    final dao = database.trafficStatisticsDao;
-    final now = DateTime.now();
-    Future<void> put(String id, DateTime endedAt) {
-      return dao.recordClosed([
-        TrafficStatisticsCompanion.insert(
-          connectionId: id,
-          host: 'example.com',
-          process: '',
-          proxy: 'Node-A',
-          direct: false,
-          rule: 'DIRECT',
-          rulePayload: '',
-          upload: 1,
-          download: 1,
-          startedAt: endedAt,
-          endedAt: endedAt,
-          profileId: 0,
-          profileLabel: '',
-        ),
-      ]);
-    }
-
-    await put(
-      'old',
-      now.subtract(trafficStatisticsRetention + const Duration(days: 1)),
-    );
-    await put('kept', now.subtract(const Duration(days: 1)));
-
-    expect(
-      await dao.pruneOlderThan(now.subtract(trafficStatisticsRetention)),
-      1,
-    );
-    expect(await database.trafficStatistics.count.getSingle(), 1);
-    expect(
-      (await dao.totals(
-        now.subtract(const Duration(days: 2)),
-        now.add(const Duration(days: 1)),
-      )).count,
-      1,
-    );
-  });
-
-  test('tunnel sessions DAO measures overlap within a window', () async {
-    final dao = database.tunnelSessionsDao;
-    final start = DateTime(2026, 11, 19, 10);
-    final end = start.add(const Duration(hours: 1));
-
-    await dao.openSession(start.subtract(const Duration(hours: 1)));
-    await dao.closeOpenSessions(start.add(const Duration(minutes: 30)));
-    await dao.openSession(start.add(const Duration(minutes: 15)));
-    await dao.closeOpenSessions(
-      start.add(const Duration(hours: 1, minutes: 30)),
-    );
-    final openId = await dao.openSession(
-      start.add(const Duration(minutes: 45)),
-    );
-
-    expect(await dao.uptime(start, end), const Duration(minutes: 90));
-
-    final sessions = await database.select(database.tunnelSessions).get();
-    expect(sessions.map((session) => session.id), contains(openId));
-    expect(
-      sessions.singleWhere((session) => session.id == openId).endedAt == null,
-      isTrue,
-    );
-
-    expect(await dao.pruneClosedBefore(start.add(const Duration(hours: 1))), 1);
-    expect(await database.tunnelSessions.count.getSingle(), 2);
   });
 }

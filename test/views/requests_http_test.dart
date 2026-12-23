@@ -1,6 +1,4 @@
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/core/controller.dart';
-import 'package:fl_clash/core/interface.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/features.dart';
 import 'package:fl_clash/models/models.dart';
@@ -15,15 +13,13 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mocktail/mocktail.dart';
 
+import '../helpers/core_mocks.dart';
 import '../helpers/glyph_finders.dart';
 import '../helpers/record_lines.dart';
 import '../helpers/status_menu.dart';
 import '../helpers/test_app.dart';
 import '../helpers/test_profiles.dart';
-
-class _MockCoreHandlerInterface extends Mock implements CoreHandlerInterface {}
 
 const _paneSize = Size(1400, 1000);
 const _phoneSize = Size(400, 860);
@@ -54,7 +50,7 @@ MitmExchangeSummary _summary(
   actionKinds: actionKinds,
   responseSize: 2048,
   duration: 35,
-  connectionId: 'c1',
+  connectionId: 1,
   app: MitmApp(process: process),
 );
 
@@ -83,7 +79,7 @@ Future<MitmQueryPage> _query({
 );
 
 TrackerInfo _connection() => TrackerInfo(
-  id: 'c1',
+  id: 1,
   start: _start,
   metadata: const Metadata(
     network: 'tcp',
@@ -107,15 +103,26 @@ void main() {
     container = ProviderContainer(
       overrides: [
         profilesProvider.overrideWith(TestProfiles.new),
-        coreHandlerProvider.overrideWithValue(
-          CoreController.scoped(_MockCoreHandlerInterface()),
-        ),
+        coreHandlerProvider.overrideWithValue(coreMocks().controller),
         ...overrides,
       ],
     );
     addTearDown(container.dispose);
     globalState.container = container;
     container.listen(patchClashConfigProvider, (_, _) {});
+  }
+
+  void openOnHttp() {
+    container.listen(appSettingProvider, (_, _) {});
+    container
+        .read(appSettingProvider.notifier)
+        .update(
+          (state) => state.copyWith(
+            requestsView: const RequestsViewProps(
+              segment: RequestsSegment.http,
+            ),
+          ),
+        );
   }
 
   void capture({bool on = true}) => container
@@ -140,12 +147,7 @@ void main() {
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: TestApp(
-          child: RequestsView(
-            connectionsReader: () async => const [],
-            httpQuery: query,
-          ),
-        ),
+        child: TestApp(child: RequestsView(httpQuery: query)),
       ),
     );
     await tester.pump();
@@ -191,7 +193,7 @@ void main() {
 
     capture();
     await tester.pumpAndSettle();
-    expect(find.text('HTTP'), findsOneWidget);
+    expect(find.text('HTTP'), [findsOneWidget].firstOrNull ?? findsNothing);
 
     await teardownView(tester);
   });
@@ -215,13 +217,12 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    openOnHttp();
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
         child: TestApp(
           child: RequestsView(
-            segment: RequestsSegment.http,
-            connectionsReader: () async => const [],
             httpQuery: ({before, since, required limit}) async {
               asked.add(since);
               return page;
@@ -240,11 +241,12 @@ void main() {
       version: 6,
       exchanges: [_summary(1, path: '/other')],
     );
+    asked.clear();
     container.read(coreStatusProvider.notifier).value = CoreStatus.connected;
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
 
-    expect(asked.last, isNull);
+    expect(asked.first, isNull);
     expect(find.text('/other'), findsOneWidget);
     expect(find.text('/rewritten'), findsNothing);
 
@@ -267,13 +269,12 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
+      openOnHttp();
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: container,
           child: TestApp(
             child: RequestsView(
-              segment: RequestsSegment.http,
-              connectionsReader: () async => const [],
               httpQuery: ({before, since, required limit}) async => page,
             ),
           ),
@@ -332,16 +333,11 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    openOnHttp();
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: TestApp(
-          child: RequestsView(
-            segment: RequestsSegment.http,
-            connectionsReader: () async => const [],
-            httpQuery: _query,
-          ),
-        ),
+        child: const TestApp(child: RequestsView(httpQuery: _query)),
       ),
     );
     await tester.pumpAndSettle();
@@ -355,11 +351,7 @@ void main() {
     );
     expect(tabs, findsOneWidget);
     expect(
-      tester
-          .getRect(
-            find.ancestor(of: tabs, matching: find.byType(Scrollable)).first,
-          )
-          .right,
+      tester.getRect(tabs).right,
       lessThanOrEqualTo(tester.getRect(find.byType(DetailSheet)).right),
     );
 
@@ -393,16 +385,11 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     container.read(viewSizeProvider.notifier).update((_) => _paneSize);
     tester.view.physicalSize = _paneSize;
+    openOnHttp();
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: TestApp(
-          child: RequestsView(
-            segment: RequestsSegment.http,
-            connectionsReader: () async => const [],
-            httpQuery: _query,
-          ),
-        ),
+        child: const TestApp(child: RequestsView(httpQuery: _query)),
       ),
     );
     await tester.pumpAndSettle();
@@ -448,16 +435,11 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    openOnHttp();
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: TestApp(
-          child: RequestsView(
-            segment: RequestsSegment.http,
-            connectionsReader: () async => const [],
-            httpQuery: _query,
-          ),
-        ),
+        child: const TestApp(child: RequestsView(httpQuery: _query)),
       ),
     );
     await tester.pumpAndSettle();
@@ -591,16 +573,16 @@ void main() {
             method: 'GET',
             url: 'https://api.test/ok',
             status: 200,
-            connection: 'c1',
+            connectionId: 1,
           ),
         ),
       ],
     );
     capture();
-    container.read(requestsProvider.notifier).addRequest(_connection());
+    container.read(requestsProvider.notifier).addRequests([_connection()]);
     await pumpHttp(tester);
 
-    expect(find.text('Select a request'), findsOneWidget);
+    expect(find.text('Capture overview'), findsOneWidget);
     await tester.tap(find.text('/ok'));
     await tester.pumpAndSettle();
 
@@ -643,7 +625,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(MitmExchangeView), findsNothing);
-    expect(find.text('Select a request'), findsOneWidget);
+    expect(find.text('Capture overview'), findsOneWidget);
 
     await teardownView(tester);
   });
@@ -675,7 +657,7 @@ void main() {
 
     expect(find.text('/other'), findsOneWidget);
     expect(find.byType(MitmExchangeView), findsNothing);
-    expect(find.text('Select a request'), findsOneWidget);
+    expect(find.text('Capture overview'), findsOneWidget);
 
     await teardownView(tester);
   });
@@ -799,16 +781,11 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    openOnHttp();
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: TestApp(
-          child: RequestsView(
-            segment: RequestsSegment.http,
-            connectionsReader: () async => const [],
-            httpQuery: _query,
-          ),
-        ),
+        child: const TestApp(child: RequestsView(httpQuery: _query)),
       ),
     );
     await tester.pumpAndSettle();
@@ -846,56 +823,5 @@ void main() {
     );
 
     await teardownView(tester);
-  });
-
-  group('mitmQueryFor', () {
-    const page = MitmQueryPage(capturing: true, version: 1, exchanges: []);
-    Future<MitmQueryPage> coreQuery({
-      int? before,
-      int? since,
-      required int limit,
-    }) async => page;
-    Future<MitmQueryPage> query9090({
-      int? before,
-      int? since,
-      required int limit,
-    }) async => page;
-
-    MitmQuery? pick({MitmQuery? injected, bool connected = true}) =>
-        mitmQueryFor(
-          injected: injected,
-          coreConnected: connected,
-          isIOS: true,
-          coreQuery: coreQuery,
-          query9090: query9090,
-        );
-
-    test('reads the extension core over 9090 on iOS', () {
-      expect(identical(pick(), query9090), isTrue);
-    });
-
-    test('prefers the injected query in tests', () {
-      expect(identical(pick(injected: coreQuery), coreQuery), isTrue);
-    });
-
-    test('reads nothing while the Core is down', () {
-      expect(pick(connected: false), isNull);
-    });
-
-    test('reads the Core elsewhere', () {
-      expect(
-        identical(
-          mitmQueryFor(
-            injected: null,
-            coreConnected: true,
-            isIOS: false,
-            coreQuery: coreQuery,
-            query9090: query9090,
-          ),
-          coreQuery,
-        ),
-        isTrue,
-      );
-    });
   });
 }

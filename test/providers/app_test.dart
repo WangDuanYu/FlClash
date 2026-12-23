@@ -1,48 +1,18 @@
+import 'dart:typed_data';
+
 import 'package:fl_clash/common/fixed.dart';
 import 'package:fl_clash/core/controller.dart';
-import 'package:fl_clash/core/external_controller.dart';
-import 'package:fl_clash/core/interface.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/app.dart';
+import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/providers/core.dart';
-import 'package:fl_clash/providers/route_state.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:riverpod/riverpod.dart';
 
-class _MockCore extends Mock implements CoreHandlerInterface {}
-
-class _MockExternalControllerClient extends Mock
-    implements ExternalControllerClient {}
-
-const _runningVpnOptions = VpnOptions(
-  enable: true,
-  port: 7890,
-  ipv6: false,
-  dnsHijacking: false,
-  accessControlProps: AccessControlProps(),
-  allowBypass: false,
-  systemProxy: false,
-  bypassDomain: [],
-  stack: 'gvisor',
-);
-
-ProviderContainer _tunnelUpContainer({
-  required _MockCore core,
-  required _MockExternalControllerClient client,
-}) {
-  final container = ProviderContainer(
-    overrides: [
-      coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
-      externalControllerClientProvider.overrideWithValue(client),
-    ],
-  );
-  addTearDown(container.dispose);
-  container.read(runningVpnOptionsProvider.notifier).value = _runningVpnOptions;
-  return container;
-}
+import '../helpers/core_mocks.dart';
 
 void main() {
   late ProviderContainer container;
@@ -57,16 +27,23 @@ void main() {
 
   test('the rules in force are listed again each time the Core connects, '
       'and kept while it is away', () async {
-    final core = _MockCore();
-    final rules = RuleTable.of(const [(type: 'MATCH', payload: '')]);
+    final mocks = coreMocks();
     var calls = 0;
-    when(core.getRules).thenAnswer((_) async {
+    when(mocks.api.ruleList).thenAnswer((_) async {
       calls++;
-      return calls == 1 ? throw StateError('stopped') : rules;
+      return calls == 1
+          ? throw StateError('stopped')
+          : {
+              'rules': [
+                {'type': 'MATCH', 'payload': '', 'target': 'DIRECT'},
+              ],
+            };
     });
     final container = ProviderContainer(
       overrides: [
-        coreHandlerProvider.overrideWithValue(CoreController.test(core)),
+        coreHandlerProvider.overrideWithValue(
+          CoreController.scoped(mocks.backend),
+        ),
       ],
     );
     addTearDown(container.dispose);
@@ -79,68 +56,13 @@ void main() {
     );
     status.value = CoreStatus.connecting;
     status.value = CoreStatus.connected;
-    expect(await container.read(activeRulesProvider.future), rules);
+    final rules = await container.read(activeRulesProvider.future);
+    expect(rules.holds(0, type: 'MATCH', payload: ''), isTrue);
 
     status.value = CoreStatus.disconnected;
     await Future<void>.delayed(Duration.zero);
-    expect(container.read(activeRulesProvider).value, rules);
+    expect(container.read(activeRulesProvider).value, same(rules));
     expect(calls, 2);
-  });
-
-  group('activeRules over 9090', () {
-    test('takes the rules from 9090 when the tunnel is up', () async {
-      final core = _MockCore();
-      final client = _MockExternalControllerClient();
-      final rules = RuleTable.of(const [(type: 'MATCH', payload: '')]);
-      when(() => client.fetchRules()).thenAnswer((_) async => rules);
-      final container = _tunnelUpContainer(core: core, client: client);
-      container.listen(activeRulesProvider, (_, _) {}, onError: (_, _) {});
-
-      expect(await container.read(activeRulesProvider.future), rules);
-
-      verify(() => client.fetchRules()).called(1);
-      verifyNever(() => core.getRules());
-      expect(container.read(routeTrackerProvider).live, isTrue);
-    });
-
-    test('falls back to the Core when 9090 answers nothing', () async {
-      final core = _MockCore();
-      final client = _MockExternalControllerClient();
-      final rules = RuleTable.of(const [(type: 'MATCH', payload: '')]);
-      when(() => client.fetchRules()).thenAnswer((_) async => null);
-      when(core.getRules).thenAnswer((_) async => rules);
-      final container = _tunnelUpContainer(core: core, client: client);
-      container.listen(activeRulesProvider, (_, _) {}, onError: (_, _) {});
-
-      expect(await container.read(activeRulesProvider.future), rules);
-
-      verify(() => client.fetchRules()).called(1);
-      verify(core.getRules).called(1);
-      expect(container.read(routeTrackerProvider).live, isFalse);
-    });
-  });
-
-  group('AuthorizedTunEnable provider', () {
-    test('default is none', () {
-      expect(
-        container.read(authorizedTunEnableProvider),
-        TunAuthorizationState.none,
-      );
-    });
-
-    test('can store authorized and unauthorized results', () {
-      final notifier = container.read(authorizedTunEnableProvider.notifier);
-      notifier.update((_) => TunAuthorizationState.authorized);
-      expect(
-        container.read(authorizedTunEnableProvider),
-        TunAuthorizationState.authorized,
-      );
-      notifier.update((_) => TunAuthorizationState.unauthorized);
-      expect(
-        container.read(authorizedTunEnableProvider),
-        TunAuthorizationState.unauthorized,
-      );
-    });
   });
 
   group('Packages provider', () {
@@ -196,55 +118,6 @@ void main() {
 
       expect(container.read(providersProvider).single, provider);
     });
-
-    test(
-      'syncProviders takes the list from 9090 when the tunnel is up',
-      () async {
-        final core = _MockCore();
-        final client = _MockExternalControllerClient();
-        final provider = ExternalProvider(
-          name: 'Proxy',
-          type: 'Proxy',
-          count: 1,
-          vehicleType: 'HTTP',
-          updateAt: DateTime(2026),
-        );
-        when(() => client.fetchProviders()).thenAnswer((_) async => [provider]);
-        final tunnelContainer = _tunnelUpContainer(core: core, client: client);
-
-        await tunnelContainer.read(providersProvider.notifier).syncProviders();
-
-        expect(tunnelContainer.read(providersProvider), [provider]);
-        verify(() => client.fetchProviders()).called(1);
-        verifyNever(() => core.getExternalProviders());
-        expect(tunnelContainer.read(routeTrackerProvider).live, isTrue);
-      },
-    );
-
-    test(
-      'syncProviders falls back to the Core when 9090 answers nothing',
-      () async {
-        final core = _MockCore();
-        final client = _MockExternalControllerClient();
-        final provider = ExternalProvider(
-          name: 'Proxy',
-          type: 'Proxy',
-          count: 1,
-          vehicleType: 'HTTP',
-          updateAt: DateTime(2026),
-        );
-        when(() => client.fetchProviders()).thenAnswer((_) async => null);
-        when(core.getExternalProviders).thenAnswer((_) async => [provider]);
-        final tunnelContainer = _tunnelUpContainer(core: core, client: client);
-
-        await tunnelContainer.read(providersProvider.notifier).syncProviders();
-
-        expect(tunnelContainer.read(providersProvider), [provider]);
-        verify(() => client.fetchProviders()).called(1);
-        verify(core.getExternalProviders).called(1);
-        expect(tunnelContainer.read(routeTrackerProvider).live, isFalse);
-      },
-    );
   });
 
   group('SystemBrightness provider', () {
@@ -455,25 +328,23 @@ void main() {
       );
       addTearDown(subscription.close);
 
-      container
-          .read(requestsProvider.notifier)
-          .addRequest(
-            TrackerInfo(
-              id: '1',
-              start: DateTime.utc(2026),
-              metadata: const Metadata(network: 'tcp', host: 'example.com'),
-              chains: const ['Proxy'],
-              rule: 'DOMAIN',
-              rulePayload: 'example.com',
-            ),
-          );
+      container.read(requestsProvider.notifier).addRequests([
+        TrackerInfo(
+          id: 1,
+          start: DateTime.utc(2026),
+          metadata: const Metadata(network: 'tcp', host: 'example.com'),
+          chains: const ['Proxy'],
+          rule: 'DOMAIN',
+          rulePayload: 'example.com',
+        ),
+      ]);
 
       expect(notifications, 1);
       expect(container.read(requestsProvider).length, 1);
     });
 
     test('Requests.updateTraffic updates the requests it names', () {
-      TrackerInfo request(String id) => TrackerInfo(
+      TrackerInfo request(int id) => TrackerInfo(
         id: id,
         upload: 460,
         start: DateTime.utc(2026),
@@ -484,8 +355,8 @@ void main() {
       );
       final notifier = container.read(requestsProvider.notifier);
       notifier.value = ConnectionLog(3);
-      notifier.addRequest(request('a'));
-      notifier.addRequest(request('b'));
+      notifier.addRequests([request(1)]);
+      notifier.addRequests([request(2)]);
       var notifications = 0;
       final subscription = container.listen(
         requestsProvider.select((state) => state.revision),
@@ -493,12 +364,12 @@ void main() {
       );
       addTearDown(subscription.close);
 
-      notifier.updateTraffic({'gone': (upload: 1, download: 1)});
+      notifier.updateTraffic({99: (upload: 1, download: 1)});
       expect(notifications, 0);
 
       notifier.updateTraffic({
-        'a': (upload: 520, download: 257835),
-        'gone': (upload: 1, download: 1),
+        1: (upload: 520, download: 257835),
+        99: (upload: 1, download: 1),
       });
 
       expect(notifications, 1);
@@ -507,13 +378,13 @@ void main() {
             .read(requestsProvider)
             .list
             .map((request) => (request.id, request.upload, request.download)),
-        [('a', 520, 257835), ('b', 460, 0)],
+        [(1, 520, 257835), (2, 460, 0)],
       );
     });
 
     test('Requests notifies once per close, sync and closeAll that changes '
         'the log, and not for one that changes nothing', () {
-      TrackerInfo request(String id, int second) => TrackerInfo(
+      TrackerInfo request(int id, int second) => TrackerInfo(
         id: id,
         start: DateTime.utc(2026).add(Duration(seconds: second)),
         metadata: const Metadata(network: 'tcp', host: 'example.com'),
@@ -523,9 +394,9 @@ void main() {
       );
       final notifier = container.read(requestsProvider.notifier);
       notifier.value = ConnectionLog(3);
-      notifier.addRequest(request('a', 0));
-      notifier.addRequest(request('b', 1));
-      notifier.addRequest(request('c', 2));
+      notifier.addRequests([request(1, 0)]);
+      notifier.addRequests([request(2, 1)]);
+      notifier.addRequests([request(3, 2)]);
       var notifications = 0;
       final subscription = container.listen(
         requestsProvider.select((state) => state.revision),
@@ -533,24 +404,25 @@ void main() {
       );
       addTearDown(subscription.close);
       final later = DateTime.utc(2026, 1, 2);
+      void listOpen(List<TrackerInfo> open) {
+        notifier.poll(
+          open,
+          Int64List.fromList([
+            for (final info in open) trackerDetailHash(info),
+          ]),
+          later,
+        );
+      }
 
-      notifier.close(['a'], at: later);
+      notifier.close([1], at: later);
       expect(notifications, 1);
-      notifier.close(['a', 'gone'], at: later);
+      notifier.close([1, 99], at: later);
       expect(notifications, 1);
 
-      notifier.sync(
-        [request('c', 2)],
-        requestedAt: later,
-        lineage: container.read(requestsProvider).lineage,
-      );
+      listOpen([request(3, 2)]);
       expect(notifications, 2);
-      expect(container.read(requestsProvider)['b']!.closedAt, later);
-      notifier.sync(
-        [request('c', 2)],
-        requestedAt: later,
-        lineage: container.read(requestsProvider).lineage,
-      );
+      expect(container.read(requestsProvider)[2]!.closedAt, later);
+      listOpen([request(3, 2)]);
       expect(notifications, 2);
 
       notifier.closeAll(at: later);
@@ -624,26 +496,6 @@ void main() {
       expect(container.read(delayDataSourceProvider), {
         url: {'B': 20},
       });
-    });
-
-    test('applies a batch of delays as one state change', () {
-      const url = 'https://test.example';
-      final changes = <DelayMap>[];
-      container.listen(delayDataSourceProvider, (_, next) => changes.add(next));
-
-      container.read(delayDataSourceProvider.notifier).setDelays([
-        const Delay(name: 'A', url: url, value: 10),
-        const Delay(name: 'B', url: url, value: -1),
-        const Delay(name: 'A', url: url, value: 20),
-        const Delay(name: 'A', url: 'https://other.example', value: 30),
-      ]);
-
-      expect(changes, [
-        {
-          url: {'A': 20, 'B': -1},
-          'https://other.example': {'A': 30},
-        },
-      ]);
     });
   });
 
@@ -751,6 +603,66 @@ void main() {
     test('default is disconnected', () {
       expect(container.read(coreStatusProvider), CoreStatus.disconnected);
     });
+  });
+  group('ConfigWarningsState provider', () {
+    const warning = ConfigWarning(
+      level: ConfigWarningLevel.warning,
+      path: 'proxies[1]',
+      message: 'removed',
+    );
+
+    test('live warnings show warning-level items regardless of openLogs', () {
+      container.listen(appSettingProvider, (_, _) {});
+      container.listen(liveConfigWarningsProvider, (_, _) {});
+      container.read(coreStatusProvider.notifier).value = CoreStatus.connected;
+      const note = ConfigWarning(
+        level: ConfigWarningLevel.info,
+        path: 'experimental',
+        message: 'ignored',
+      );
+      container.read(configWarningsStateProvider.notifier).report([
+        warning,
+        note,
+      ]);
+      expect(container.read(appSettingProvider).openLogs, isFalse);
+      expect(container.read(liveConfigWarningsProvider), [warning]);
+      final settings = container.read(appSettingProvider.notifier);
+      settings.value = settings.value.copyWith(openLogs: true);
+      expect(container.read(liveConfigWarningsProvider), [warning]);
+      settings.value = settings.value.copyWith(openLogs: false);
+      expect(container.read(liveConfigWarningsProvider), [warning]);
+      expect(container.read(configWarningsStateProvider), [warning, note]);
+    });
+
+    test('the warnings end with the connection to the core', () {
+      container.read(configWarningsStateProvider);
+      container.read(coreStatusProvider.notifier).value = CoreStatus.connected;
+      container.read(configWarningsStateProvider.notifier).value = [warning];
+      expect(container.read(configWarningsStateProvider), [warning]);
+
+      container.read(coreStatusProvider.notifier).value = CoreStatus.connecting;
+
+      expect(container.read(configWarningsStateProvider), isEmpty);
+    });
+
+    test('warnings that land once the core stopped are not kept', () {
+      container.read(coreStatusProvider.notifier).value = CoreStatus.connected;
+      container.read(coreStatusProvider.notifier).value =
+          CoreStatus.disconnected;
+
+      container.read(configWarningsStateProvider.notifier).report([warning]);
+
+      expect(container.read(configWarningsStateProvider), isEmpty);
+    });
+
+    test('a starting core keeps the warnings of its setup', () {
+      container.read(coreStatusProvider.notifier).value = CoreStatus.connecting;
+
+      container.read(configWarningsStateProvider.notifier).report([warning]);
+      container.read(coreStatusProvider.notifier).value = CoreStatus.connected;
+
+      expect(container.read(configWarningsStateProvider), [warning]);
+    });
 
     test('why the core stopped is kept until it starts again', () {
       container.read(coreStopReasonProvider.notifier).value = 'pipe reset';
@@ -765,72 +677,6 @@ void main() {
       final capabilities = container.read(coreCapabilitiesStateProvider);
 
       expect(capabilities.restricted, isFalse);
-    });
-  });
-
-  group('DnsQueries', () {
-    DnsQuery query(
-      String domain, {
-      String type = 'A',
-      String upstream = 'udp://1.1.1.1:53',
-      bool cached = true,
-      List<String> answers = const ['47.113.151.50'],
-      int delay = 0,
-      DateTime? time,
-    }) {
-      return DnsQuery(
-        domain: domain,
-        type: type,
-        upstream: upstream,
-        cached: cached,
-        answers: answers,
-        delay: delay,
-        time: time ?? DateTime.utc(2026, 11, 14, 7, 2, 4),
-      );
-    }
-
-    test('identical consecutive queries stay separate rows', () {
-      final notifier = container.read(dnsQueriesProvider.notifier);
-      notifier.addQuery(query('k9iayrbe.9527jc.com'));
-      notifier.addQuery(
-        query(
-          'k9iayrbe.9527jc.com',
-          delay: 0,
-          time: DateTime.utc(2026, 11, 14, 7, 2, 5),
-        ),
-      );
-
-      final list = container.read(dnsQueriesProvider).list;
-      expect(list, hasLength(2));
-    });
-
-    test('three identical queries stay three rows', () {
-      final notifier = container.read(dnsQueriesProvider.notifier);
-      for (var i = 0; i < 3; i++) {
-        notifier.addQuery(query('k9iayrbe.9527jc.com'));
-      }
-
-      final list = container.read(dnsQueriesProvider).list;
-      expect(list, hasLength(3));
-    });
-
-    test('a different query between two identical ones stays three rows', () {
-      final notifier = container.read(dnsQueriesProvider.notifier);
-      notifier.addQuery(query('k9iayrbe.9527jc.com'));
-      notifier.addQuery(query('api.ip.sb', type: 'AAAA', cached: false));
-      notifier.addQuery(query('k9iayrbe.9527jc.com'));
-
-      final list = container.read(dnsQueriesProvider).list;
-      expect(list, hasLength(3));
-    });
-
-    test('a query with different answers does not collapse', () {
-      final notifier = container.read(dnsQueriesProvider.notifier);
-      notifier.addQuery(query('k9iayrbe.9527jc.com'));
-      notifier.addQuery(query('k9iayrbe.9527jc.com', answers: ['1.12.47.53']));
-
-      final list = container.read(dnsQueriesProvider).list;
-      expect(list, hasLength(2));
     });
   });
 }

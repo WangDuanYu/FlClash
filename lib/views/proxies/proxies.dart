@@ -113,30 +113,28 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
     ];
   }
 
-  IconButtonData? _buildPrimaryAction() {
-    final isDelayTesting = _isTab
-        ? ref.watch(currentGroupDelayTestingProvider)
-        : ref.watch(
-            delayTestingGroupsProvider.select((state) => state.isNotEmpty),
-          );
+  IconButtonData _delayAction({bool all = false}) {
+    final isDelayTesting = all
+        ? ref.watch(
+                pendingDelayTestsProvider.select((state) => state.isNotEmpty),
+              ) ||
+              ref.watch(
+                delayTestingGroupsProvider.select((state) => state.isNotEmpty),
+              )
+        : ref.watch(currentGroupDelayTestingProvider);
     return IconButtonData(
       glyph: AppGlyphs.bolt,
-      onPressed: _isTab
-          ? () => _proxiesTabKey.currentState?.delayTestCurrentGroup()
-          : _delayTestAllGroups,
+      onPressed: () {
+        if (all) {
+          ref
+              .read(proxiesActionProvider.notifier)
+              .delayTestGroups(ref.read(currentGroupsStateProvider).value);
+          return;
+        }
+        _proxiesTabKey.currentState?.delayTestCurrentGroup();
+      },
       tooltip: context.appLocalizations.delayTest,
       isLoading: isDelayTesting,
-    );
-  }
-
-  Future<void> _delayTestAllGroups() async {
-    final groups = ref.read(proxiesListStateProvider).groups;
-    await Future.wait(
-      groups.map(
-        (group) => ref
-            .read(proxiesActionProvider.notifier)
-            .delayTestPageGroup(group.name),
-      ),
     );
   }
 
@@ -166,27 +164,50 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
   Widget build(BuildContext context) {
     final style = ref.watch(proxiesStyleSettingProvider);
     final isLoading = ref.watch(loadingProvider(LoadingTag.proxies));
+    final isInit = ref.watch(initProvider);
+    final groupsEmpty = ref.watch(
+      currentGroupsStateProvider.select((state) => state.value.isEmpty),
+    );
+    final isUnlisted = !isInit && groupsEmpty;
     final picker = widget.picker;
-    final primaryAction = _buildPrimaryAction();
+    // Resident on the in-app Core: tunnel off but play button on
+    // still lists nodes and tests delays through that Core.
+    final tunnelOff = system.isIOS &&
+        !picker &&
+        !ref.watch(isStartProvider) &&
+        !ref.watch(appCoreRunningProvider);
+    final mobile = ViewScope.isMobileOf(context);
+    final locate = IconButtonData(
+      glyph: AppGlyphs.locate,
+      onPressed: () => _proxiesTabKey.currentState?.scrollToGroupSelected(),
+      tooltip: context.appLocalizations.scrollToSelected,
+    );
+    final delay = picker
+        ? _delayAction(all: true)
+        : _isTab && !mobile
+        ? _delayAction()
+        : null;
     return Scaffold(
-      isLoading: isLoading,
+      isLoading: isLoading || !isInit,
       resizeToAvoidBottomInset: false,
-      primaryAction: primaryAction,
-      searchActions: [?primaryAction],
-      iconActions: [
-        if (_isTab && !picker)
-          IconButtonData(
-            glyph: AppGlyphs.locate,
-            onPressed: () {
-              _proxiesTabKey.currentState?.scrollToGroupSelected();
-            },
-            tooltip: context.appLocalizations.scrollToSelected,
-          ),
-      ],
-      menuItems: picker ? const [] : _buildMenuItems(context, style),
+      searchActions: [if (_isTab && !tunnelOff) delay ?? locate],
+      iconActions: [if (!tunnelOff) ?delay, if (_isTab && !picker && !tunnelOff) locate],
+      menuItems: picker || tunnelOff ? const [] : _buildMenuItems(context, style),
       title: context.appLocalizations.proxies,
       searchState: AppBarSearchState(onSearch: _onSearch),
       body: switch (style.type) {
+        _ when isUnlisted => const SizedBox.shrink(),
+        // Groups come from the Core; on iOS with the tunnel off there
+        // are none until it starts, so say so instead of a blank page.
+        _ when tunnelOff || (groupsEmpty && system.isIOS) => Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32),
+            child: Text(
+              context.appLocalizations.tunnelOffProxiesTip,
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
         ProxiesType.tab => _tabView,
         ProxiesType.list || ProxiesType.icons => const ProxiesListView(),
       },

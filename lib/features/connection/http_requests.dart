@@ -21,17 +21,6 @@ typedef MitmQuery =
 /// The most Concord's `mitm.query` gives in one page.
 const mitmQueryPageLimit = 64;
 
-/// Picks the query the HTTP segment reads: the injected one in tests, the
-/// extension core over 9090 on iOS, the Core elsewhere. Null while the Core
-/// is down.
-MitmQuery? mitmQueryFor({
-  required MitmQuery? injected,
-  required bool coreConnected,
-  required bool isIOS,
-  required MitmQuery coreQuery,
-  required MitmQuery query9090,
-}) => injected ?? (coreConnected ? (isIOS ? query9090 : coreQuery) : null);
-
 extension MitmExchangeSummaryExt on MitmExchangeSummary {
   /// Answered 4xx or 5xx, or not answered at all.
   bool get isFailed => switch (statusClass) {
@@ -58,6 +47,8 @@ class HttpRequestFeed extends RecordFeed<MitmExchangeSummary> {
 
   final _byId = SplayTreeMap<int, MitmExchangeSummary>();
   int? _version;
+  bool? _capturing;
+
   var _session = 0;
   int? _readingIn;
   var _stale = false;
@@ -68,6 +59,9 @@ class HttpRequestFeed extends RecordFeed<MitmExchangeSummary> {
 
   /// Grows each time the Core is found restarted, which starts its ids over.
   int get runs => _runs;
+
+  /// Null until a complete pass, including a pass with no records.
+  bool? get capturing => _capturing;
 
   Future<void> read(MitmQuery query) async {
     final session = _session;
@@ -97,6 +91,7 @@ class HttpRequestFeed extends RecordFeed<MitmExchangeSummary> {
     int? version;
     int? before;
     var oldest = 0;
+    late bool capturing;
     do {
       final page = await query(
         before: before,
@@ -112,6 +107,7 @@ class HttpRequestFeed extends RecordFeed<MitmExchangeSummary> {
       }
       version ??= page.version;
       oldest = page.oldest;
+      capturing = page.capturing;
       for (final exchange in page.exchanges) {
         if (_byId[exchange.id] != exchange) {
           _byId[exchange.id] = exchange;
@@ -128,9 +124,13 @@ class HttpRequestFeed extends RecordFeed<MitmExchangeSummary> {
       _byId.remove(_byId.firstKey());
     }
     _version = version;
+    final changed = _capturing != capturing;
+    _capturing = capturing;
     if (_stale) {
       _stale = false;
       _show();
+    } else if (changed) {
+      notifyListeners();
     }
   }
 
@@ -162,6 +162,7 @@ class HttpRequestFeed extends RecordFeed<MitmExchangeSummary> {
   void _forget() {
     _byId.clear();
     _version = null;
+    _capturing = null;
     _stale = true;
     _runs++;
     if (_heldUpTo != null) {
@@ -262,7 +263,8 @@ class HttpRequestList extends StatelessWidget {
             illustration: NullStatusIllustration.requests,
           ),
           controller: scrollController,
-          timeAt: (fraction) => recordAtFraction(exchanges, fraction).start,
+          hintAt: (fraction) =>
+              recordAtFraction(exchanges, fraction).start.showFull,
           following: feed.following,
           onStopFollowing: () => feed.following = false,
           onFollow: () => feed.following = true,

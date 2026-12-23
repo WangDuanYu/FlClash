@@ -1,11 +1,8 @@
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/common/service_probe.dart';
-import 'package:fl_clash/core/method.dart';
-import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/core/service_probe.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
-import 'app.dart';
 import 'core.dart';
 import 'route_state.dart';
 import 'routed_probe.dart';
@@ -20,73 +17,45 @@ class OutboundIpProbe extends _$OutboundIpProbe
   @override
   RoutedProbeState<String, IpInfo> build() => buildProbe();
 
-  // A displayed failure must not stick: the direct lookup right after
-  // the tunnel goes away can fail while the network settles, and a
-  // stuck "detection failed" is worse than a late retry.
-  @override
-  bool get recheckFailures => true;
-
   @override
   Future<Map<String, ProbeAnswer<IpInfo>>> probe(
     String target,
     RouteState route,
   ) async {
-    final proxyName = target == routedOutbound && !route.proxied
+    final fromAppCore = usesAppCore(ref);
+    final proxyName =
+        target == routedOutbound && !route.proxied && !fromAppCore
         ? directOutbound
         : target;
-    // 9090 first; the Core runs the lookup when 9090 is gone, except
-    // on iOS, where the extension never answers XPC.
-    final tunnelUp = ref.read(runningVpnOptionsProvider)?.enable == true;
-    final via9090 = externalControllerUp(tunnelUp: tunnelUp)
-        ? await ref
-              .read(externalControllerClientProvider)
-              .fetchOutboundIp(
-                OutboundIpParams(
-                  proxyName: proxyName,
-                  urls: ipInfoSources.keys.toList(),
-                  timeout: outboundIpTimeoutDuration.inMilliseconds,
-                ),
-              )
-        : null;
-    // iOS only: the extension never answers XPC. A dead controller
-    // fails the probe only while the tunnel is up; re-read it here,
-    // it may have gone away while 9090 was in flight.
-    final tunnelUpNow =
-        ref.read(runningVpnOptionsProvider)?.enable == true;
-    if (via9090 == null && system.isIOS && route.live && tunnelUpNow) {
-      throw const CoreMethodException(
-        code: 'core_unavailable',
-        message: 'Core is not connected for probe.outboundIp',
-      );
-    }
-    final result =
-        via9090 ??
-        (system.isIOS && (!route.live || !tunnelUpNow)
-            ? await lookupOutboundIpDirect()
-            : await lookupOutboundIp(
-                ref.read(coreHandlerProvider),
-                proxyName,
-              ));
-    // The lookup went direct when 9090 gave nothing and the tunnel
-    // was off or the route was not live at launch.
-    final direct =
-        via9090 == null &&
-        system.isIOS &&
-        (!route.live || !tunnelUpNow);
-    if (result.error != null) {
-      commonPrint.log(
-        'outbound-ip direct failed: ${result.error} url=${result.url}',
-        logLevel: LogLevel.warning,
-      );
+    final kept = state.entryOf(target).kept;
+    // Neither Core running on iOS: look it up directly.
+    final direct = system.isIOS && !route.live && !fromAppCore;
+    final core = ref.read(coreHandlerProvider);
+    final result = direct
+        ? await lookupOutboundIpDirect()
+        : await lookupOutboundIp(
+            fromAppCore ? await core.appCoreApi : core.api,
+            proxyName,
+            reuse: kept?.route,
+          );
+    if (result.reused && kept != null) {
+      return {
+        target: ProbeAnswer(
+          value: kept.value,
+          route: kept.route,
+          coreEpoch: result.coreEpoch,
+          routeVersion: result.routeVersion,
+        ),
+      };
     }
     final value = parseOutboundIp(result);
     final exit = result.chains.firstOrNull;
     return {
       target: ProbeAnswer(
         value: value,
+        route: result.route,
         coreEpoch: result.coreEpoch,
         routeVersion: result.routeVersion,
-        hits: result.hits,
         timedOut: result.error == probeErrorTimeout,
         direct: direct,
       ),
@@ -96,8 +65,6 @@ class OutboundIpProbe extends _$OutboundIpProbe
           value: value,
           coreEpoch: result.coreEpoch,
           routeVersion: result.routeVersion,
-          hits: result.nodeHits,
-          direct: direct,
         ),
     };
   }

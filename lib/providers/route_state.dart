@@ -1,19 +1,24 @@
 import 'dart:async';
 
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/core/method.dart';
+import 'package:fl_clash/core/core.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import 'app.dart';
-import 'config.dart';
 import 'core.dart';
 import 'state.dart';
 
 part 'generated/route_state.g.dart';
+
+/// Probes follow the tunnel Core, else the in-app Core on iOS.
+bool usesAppCore(Ref ref) =>
+    system.isIOS &&
+    ref.read(coreStatusProvider) != CoreStatus.connected &&
+    ref.read(appCoreRunningProvider) &&
+    !ref.read(suspendProvider);
 
 /// What a probe answer is judged against. Nothing is fresh until the Core's
 /// counters have been read, otherwise every answer would fail the epoch
@@ -99,7 +104,7 @@ class RouteState {
 }
 
 /// The route a probe answer was produced under: the Core's counters when it
-/// started, the host's when it was sent, and the connections it made.
+/// started and the host's when it was sent.
 @immutable
 class RouteStamp {
   const RouteStamp({
@@ -107,22 +112,12 @@ class RouteStamp {
     required this.routeVersion,
     required this.hostEpoch,
     required this.proxied,
-    this.hits = const [],
   });
 
   final int coreEpoch;
   final int routeVersion;
   final int hostEpoch;
   final bool proxied;
-  final List<RouteHit> hits;
-
-  RouteStamp verifiedAt(int routeVersion) => RouteStamp(
-    coreEpoch: coreEpoch,
-    routeVersion: routeVersion,
-    hostEpoch: hostEpoch,
-    proxied: proxied,
-    hits: hits,
-  );
 
   @override
   bool operator ==(Object other) =>
@@ -130,17 +125,10 @@ class RouteStamp {
       other.coreEpoch == coreEpoch &&
       other.routeVersion == routeVersion &&
       other.hostEpoch == hostEpoch &&
-      other.proxied == proxied &&
-      listEquals(other.hits, hits);
+      other.proxied == proxied;
 
   @override
-  int get hashCode => Object.hash(
-    coreEpoch,
-    routeVersion,
-    hostEpoch,
-    proxied,
-    Object.hashAll(hits),
-  );
+  int get hashCode => Object.hash(coreEpoch, routeVersion, hostEpoch, proxied);
 }
 
 @Riverpod(keepAlive: true)
@@ -155,26 +143,22 @@ class RouteTracker extends _$RouteTracker {
 
   int _watchers = 0;
   int _generation = 0;
-  bool _syncing = false;
-  bool _resubscribe = false;
+  StreamSubscription<RouteStampDto>? _feed;
   Timer? _retry;
   int _failures = 0;
+  bool? _fromAppCore;
 
   @override
   RouteState build() {
-    ref.onDispose(_cancelRetry);
-    ref.listen(isStartProvider, (_, _) => _scheduleSyncProxied());
-    ref.listen(suspendProvider, (_, _) => _scheduleSyncProxied());
-    // A mode switch reroutes the core, so the probes' answers no longer
-    // describe the route they were made under.
-    ref.listen(patchClashConfigProvider.select((state) => state.mode), (
-      previous,
-      next,
-    ) {
-      if (previous != next) {
-        bumpHostEpoch();
-      }
+    ref.onDispose(() {
+      _cancelRetry();
+      unawaited(_feed?.cancel());
     });
+    final developerBuild = ref.read(isDeveloperBuildProvider);
+    if (developerBuild) {
+      ref.listen(isStartProvider, (_, _) => _scheduleSyncProxied());
+      ref.listen(suspendProvider, (_, _) => _scheduleSyncProxied());
+    }
     ref.listen(initProvider, (_, _) => _subscribe());
     ref.listen(appVisibleProvider, (_, visible) {
       if (visible) {
@@ -184,24 +168,20 @@ class RouteTracker extends _$RouteTracker {
       }
     });
     ref.listen(coreStatusProvider, (_, status) {
-      if (status == CoreStatus.connected) {
+      if (status == CoreStatus.connected || usesAppCore(ref)) {
         _subscribe();
       } else {
         _dropSync();
       }
     });
-    // On iOS the controller lives in the VPN extension while
-    // runningVpnOptionsProvider is still null after a cold start, so a
-    // watch started in that window answers nothing; re-subscribe once
-    // the listener state is restored and 9090 is reachable.
-    ref.listen(runningVpnOptionsProvider, (previous, next) {
-      if (next?.enable == true && previous?.enable != true) {
-        _subscribe();
-      }
-    });
-    return RouteState(proxied: _hostProxied);
+    if (system.isIOS) {
+      ref.listen(appCoreRunningProvider, (_, _) => _syncSource());
+      ref.listen(suspendProvider, (_, _) => _syncSource());
+    }
+    return RouteState(proxied: developerBuild && _hostProxied);
   }
 
+  /// Followed only in a Developer build, where the Core never starts its listeners.
   bool get _hostProxied =>
       ref.read(isStartProvider) && !ref.read(suspendProvider);
 
@@ -209,7 +189,16 @@ class RouteTracker extends _$RouteTracker {
       _watchers > 0 &&
       ref.read(appVisibleProvider) &&
       ref.read(initProvider) &&
-      ref.read(coreStatusProvider) == CoreStatus.connected;
+      (ref.read(coreStatusProvider) == CoreStatus.connected ||
+          usesAppCore(ref));
+
+  void _syncSource() {
+    if (usesAppCore(ref)) {
+      _subscribe();
+    } else if (ref.read(coreStatusProvider) != CoreStatus.connected) {
+      _dropSync();
+    }
+  }
 
   void attach() {
     if (++_watchers == 1) {
@@ -234,21 +223,10 @@ class RouteTracker extends _$RouteTracker {
     state = state.copyWith(
       coreEpoch: snapshot.coreEpoch,
       routeVersion: snapshot.routeVersion,
-      proxied: _hostProxied,
+      proxied: ref.read(isDeveloperBuildProvider) ? null : snapshot.running,
       hostEpoch: state.synced ? state.hostEpoch : state.hostEpoch + 1,
       synced: true,
       live: true,
-    );
-  }
-
-  void markControllerLive() {
-    if (state.live) {
-      return;
-    }
-    state = state.copyWith(
-      live: true,
-      synced: true,
-      hostEpoch: state.hostEpoch + 1,
     );
   }
 
@@ -281,79 +259,69 @@ class RouteTracker extends _$RouteTracker {
     }
   }
 
-  Future<void> _subscribe() async {
+  /// The first item is the Core's current counters, the rest are its moves.
+  void _subscribe() {
     _retry?.cancel();
+    _retry = null;
     if (!_ready) {
       return;
     }
-    if (_syncing) {
-      _resubscribe = true;
-      return;
+    final fromAppCore = usesAppCore(ref);
+    if (_fromAppCore != null && _fromAppCore != fromAppCore) {
+      state = state.copyWith(synced: false, live: false);
     }
-    _syncing = true;
-    _resubscribe = false;
+    _fromAppCore = fromAppCore;
     final generation = ++_generation;
-    RouteSnapshot? snapshot;
-    try {
-      snapshot = await _watchViaExternalController(true);
-      // iOS only: the extension never answers XPC, so a dead controller
-      // leaves the snapshot empty and the retry below runs instead.
-      snapshot ??= system.isIOS
-          ? null
-          : await ref.read(coreHandlerProvider).watchRoute(true);
-    } catch (error) {
-      commonPrint.log(
-        'watchRoute failed: $error',
-        logLevel: coreFailureLogLevel(error),
-      );
-    } finally {
-      _syncing = false;
-    }
-    if (!ref.mounted) {
+    unawaited(_feed?.cancel());
+    _feed = null;
+    unawaited(_openFeed(generation, fromAppCore));
+  }
+
+  Future<void> _openFeed(int generation, bool fromAppCore) async {
+    final core = ref.read(coreHandlerProvider);
+    final api = fromAppCore ? await core.appCoreApi : core.api;
+    if (!ref.mounted || generation != _generation) {
       return;
     }
-    if (generation == _generation) {
-      if (snapshot != null) {
-        _failures = 0;
-        applySnapshot(snapshot);
-      } else if (!_resubscribe) {
-        // iOS: a null snapshot means the extension core is not
-        // answering, so the route is not live; clear it so probes
-        // fall back to direct instead of failing on a stale flag.
-        if (system.isIOS && state.live) {
-          state = state.copyWith(live: false, synced: false);
-        }
-        _retryLater();
-      }
-    }
-    if (_resubscribe) {
-      unawaited(_subscribe());
-    }
+    _feed = api
+        .watchRoute()
+        .listen(
+          (stamp) {
+            if (!ref.mounted || generation != _generation) {
+              return;
+            }
+            _failures = 0;
+            applySnapshot(routeSnapshotOf(stamp));
+          },
+          onError: (Object error) {
+            if (!ref.mounted || generation != _generation) {
+              return;
+            }
+            commonPrint.log(
+              'watchRoute failed: $error',
+              logLevel: coreFailureLogLevel(error),
+            );
+            _retryLater();
+          },
+          onDone: () {
+            if (ref.mounted && generation == _generation && _retry == null) {
+              _retryLater();
+            }
+          },
+        );
   }
 
   void _retryLater() {
+    _retry?.cancel();
     final delay = _retryDelays[_failures.clamp(0, _retryDelays.length - 1)];
     _failures++;
-    _retry = Timer(delay, () => unawaited(_subscribe()));
+    _retry = Timer(delay, _subscribe);
   }
 
   void _cancelRetry() {
     _retry?.cancel();
     _retry = null;
     _failures = 0;
-  }
-
-  /// The watch over 9090, or null when the controller is not expected to
-  /// answer. A null answer falls back to the Core, except on iOS, where
-  /// the extension never answers XPC; a thrown one never happens, the
-  /// client answers null instead.
-  Future<RouteSnapshot?> _watchViaExternalController(bool watch) {
-    if (!externalControllerUp(
-      tunnelUp: ref.read(runningVpnOptionsProvider)?.enable == true,
-    )) {
-      return Future.value();
-    }
-    return ref.read(externalControllerClientProvider).fetchRouteWatch(watch);
   }
 
   /// Deferred because a widget releases its target from dispose.
@@ -365,41 +333,16 @@ class RouteTracker extends _$RouteTracker {
         state = state.copyWith(live: false);
       }
     });
-    if (ref.read(coreStatusProvider) != CoreStatus.connected) {
-      return;
-    }
-    unawaited(_releaseWatch());
-  }
-
-  Future<void> _releaseWatch() async {
-    try {
-      if (await _watchViaExternalController(false) != null) {
-        return;
-      }
-    } catch (error) {
-      commonPrint.log(
-        'watchRoute release via 9090 failed: $error',
-        logLevel: coreFailureLogLevel(error),
-      );
-    }
-    // iOS only: the extension never answers XPC, so there is no
-    // release to send when 9090 is gone.
-    if (system.isIOS) {
-      return;
-    }
-    try {
-      await ref.read(coreHandlerProvider).watchRoute(false);
-    } catch (error) {
-      commonPrint.log(
-        'watchRoute release failed: $error',
-        logLevel: coreFailureLogLevel(error),
-      );
-    }
+    unawaited(_feed?.cancel());
+    _feed = null;
   }
 
   void _dropSync() {
     _cancelRetry();
+    _fromAppCore = null;
     _generation++;
+    unawaited(_feed?.cancel());
+    _feed = null;
     if (state.synced || state.live) {
       state = state.copyWith(synced: false, live: false);
     }

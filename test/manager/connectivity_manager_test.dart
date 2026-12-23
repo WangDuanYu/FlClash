@@ -11,7 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rust_api/rust_api.dart' show NetworkState;
+import 'package:native/native.dart' show NetworkState;
 
 const _wifi = NetworkState(wifi: true, vpn: false);
 const _offWifi = NetworkState(wifi: false, vpn: false);
@@ -44,7 +44,6 @@ void main() {
     WidgetTester tester, {
     required SsidReader readSsid,
     void Function(NetworkState)? onConnectivityChanged,
-    LocalIpRefresher? refreshLocalIp,
     List<String> excludeSSIDs = const ['Home'],
   }) async {
     await tester.pumpWidget(
@@ -54,7 +53,6 @@ void main() {
           connectivityStream: connectivity.stream,
           readSsid: readSsid,
           onConnectivityChanged: onConnectivityChanged,
-          refreshLocalIp: refreshLocalIp ?? () async {},
           child: const SizedBox.shrink(),
         ),
       ),
@@ -71,65 +69,6 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(currentSsid(), 'Home');
-  });
-
-  testWidgets('reads the current SSID once on cold start', (tester) async {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
-          const MethodChannel('dev.fluttercommunity.plus/connectivity'),
-          (call) async => call.method == 'check' ? <String>['wifi'] : null,
-        );
-    addTearDown(
-      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(
-            const MethodChannel('dev.fluttercommunity.plus/connectivity'),
-            null,
-          ),
-    );
-    // Exclude first, so the cold-start read is the only publish path.
-    await excludeNetworks(['Home']);
-    await pumpManager(tester, readSsid: () async => 'Home');
-    await tester.pumpAndSettle();
-
-    expect(currentSsid(), 'Home');
-  });
-
-  testWidgets('refreshes the local IP once on cold start', (tester) async {
-    var refreshes = 0;
-    await pumpManager(
-      tester,
-      readSsid: () async => 'Home',
-      refreshLocalIp: () async {
-        refreshes++;
-        container.read(localIpProvider.notifier).value = '192.168.1.20';
-      },
-    );
-    await tester.pumpAndSettle();
-
-    expect(refreshes, 1);
-    expect(container.read(localIpProvider), '192.168.1.20');
-  });
-
-  testWidgets('refreshes the local IP again when the app resumes', (
-    tester,
-  ) async {
-    var refreshes = 0;
-    await pumpManager(
-      tester,
-      readSsid: () async => 'Home',
-      refreshLocalIp: () async {
-        refreshes++;
-        container.read(localIpProvider.notifier).value = '192.168.1.20';
-      },
-    );
-    await tester.pumpAndSettle();
-    expect(refreshes, 1);
-
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await tester.pumpAndSettle();
-
-    expect(refreshes, 2);
-    expect(container.read(localIpProvider), '192.168.1.20');
   });
 
   testWidgets('clears the SSID when Wi-Fi drops', (tester) async {
@@ -326,10 +265,10 @@ void main() {
     expect(currentSsid(), isNull);
   });
 
-  testWidgets('a safe mode build never reads the SSID', (tester) async {
+  testWidgets('a Developer build never reads the SSID', (tester) async {
     container.dispose();
     container = ProviderContainer(
-      overrides: [safeModeProvider.overrideWithValue(true)],
+      overrides: [isDeveloperBuildProvider.overrideWithValue(true)],
     );
     globalState.container = container;
     var reads = 0;

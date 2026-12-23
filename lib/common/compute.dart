@@ -1,6 +1,10 @@
-import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
+import 'package:freezed_annotation/freezed_annotation.dart'
+    show EqualUnmodifiableListView;
+
+import 'proxy_index.dart';
+import 'string.dart';
 
 List<Group> computeSort({
   required List<Group> groups,
@@ -9,108 +13,51 @@ List<Group> computeSort({
   required Map<String, String> selectedMap,
   required String defaultTestUrl,
 }) {
-  return groups.map((group) {
-    final newProxies = sortProxies(
-      proxies: group.all,
-      sortType: sortType,
-      groups: groups,
-      delayMap: delayMap,
-      selectedMap: selectedMap,
-      testUrl: group.testUrl.takeFirstValid([defaultTestUrl]),
-    );
-    return group.copyWith(all: newProxies);
-  }).toList();
-}
-
-/// Sort nodes the way [computeSort] sorts them inside a group.
-List<Proxy> sortProxies({
-  required List<Proxy> proxies,
-  required ProxiesSortType sortType,
-  required List<Group> groups,
-  required DelayMap delayMap,
-  required Map<String, String> selectedMap,
-  required String testUrl,
-}) {
   return switch (sortType) {
-    ProxiesSortType.none => proxies,
-    ProxiesSortType.name => List.of(
-      proxies,
-    )..sort((a, b) => a.name.compareTo(b.name)),
-    ProxiesSortType.delay => _sortProxiesByDelay(
-      proxies: proxies,
+    ProxiesSortType.none => [
+      for (final group in groups) group.copyWith(all: group.all),
+    ],
+    ProxiesSortType.name => [
+      for (final group in groups)
+        group.copyWith(all: fastSortProxiesByName(group.all)),
+    ],
+    ProxiesSortType.delay => _sortGroupsByDelay(
       groups: groups,
       delayMap: delayMap,
       selectedMap: selectedMap,
-      testUrl: testUrl,
+      defaultTestUrl: defaultTestUrl,
     ),
   };
 }
 
-List<Proxy> _sortProxiesByDelay({
-  required List<Proxy> proxies,
+List<Group> _sortGroupsByDelay({
   required List<Group> groups,
-  required DelayMap delayMap,
-  required Map<String, String> selectedMap,
-  required String testUrl,
-}) {
-  final delayStates = {
-    for (final proxy in proxies)
-      proxy.name: computeProxyDelayState(
-        proxyName: proxy.name,
-        testUrl: testUrl,
-        groups: groups,
-        selectedMap: selectedMap,
-        delayMap: delayMap,
-      ),
-  };
-  return List.of(proxies)
-    ..sort((a, b) => delayStates[a.name]!.compareTo(delayStates[b.name]!));
-}
-
-/// The flat leaf-node list for the node folder, deduplicated by name.
-/// The core's built-in outbounds; they are policies, not real nodes.
-const _builtinOutbounds = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'};
-
-bool isBuiltinOutbound(String name) => _builtinOutbounds.contains(name);
-
-Map<String, ({Proxy proxy, Group group})> _leafNodeEntries({
-  required List<Group> groups,
-  required Set<String> groupNames,
-}) {
-  final entries = <String, ({Proxy proxy, Group group})>{};
-  for (final group in groups) {
-    for (final proxy in group.all) {
-      if (groupNames.contains(proxy.name)) continue;
-      if (isBuiltinOutbound(proxy.name)) continue;
-      entries.putIfAbsent(proxy.name, () => (proxy: proxy, group: group));
-    }
-  }
-  return entries;
-}
-
-int countLeafNodes({
-  required List<Group> groups,
-  required Set<String> groupNames,
-}) => _leafNodeEntries(groups: groups, groupNames: groupNames).length;
-
-List<({Proxy proxy, Group group})> flatLeafNodes({
-  required List<Group> groups,
-  required Set<String> groupNames,
-  required ProxiesSortType sortType,
   required DelayMap delayMap,
   required Map<String, String> selectedMap,
   required String defaultTestUrl,
 }) {
-  final entries = _leafNodeEntries(groups: groups, groupNames: groupNames);
-  final sorted = sortProxies(
-    proxies: [for (final entry in entries.values) entry.proxy],
-    sortType: sortType,
-    groups: groups,
-    delayMap: delayMap,
-    selectedMap: selectedMap,
-    testUrl: defaultTestUrl,
-  );
-  return [for (final proxy in sorted) entries[proxy.name]!];
+  final ranksByUrl = <String, Map<String, int>>{};
+  final result = <Group>[];
+  for (final group in groups) {
+    final testUrl = group.testUrl.takeFirstValid([defaultTestUrl]);
+    final groupRanks = ranksByUrl[testUrl] ??= groupDelayRanks(
+      groups: groups,
+      testUrl: testUrl,
+      selectedMap: selectedMap,
+      delayMap: delayMap,
+    );
+    result.add(
+      group.copyWith(
+        all: fastSortProxiesByDelay(
+          proxies: group.all,
+          delayMap: delayMap,
+          testUrl: testUrl,
+          groupRanks: groupRanks,
+        ),
+      ),
+    );
+  }
+  return result;
 }
 
 /// Built-in adapters whose delay probe always fails, so a timeout says nothing.
@@ -131,41 +78,47 @@ List<Group> computeHideTimeout({
   required Map<String, String> selectedMap,
   required String defaultTestUrl,
 }) {
-  final realStates = <String, SelectedProxyState>{};
-  final proxyTypes = {
-    for (final group in allGroups)
-      for (final proxy in group.all) proxy.name: proxy.type,
-  };
-  return groups.map((group) {
-    final groupTestUrl = group.testUrl.takeFirstValid([defaultTestUrl]);
-    final groupWithNow = allGroups.getGroup(group.name) ?? group;
-    final selectedName = groupWithNow.getCurrentSelectedName(
-      selectedMap[group.name] ?? '',
-    );
-    final visible = group.all.where((proxy) {
+  if (delayMap.isEmpty) {
+    return groups;
+  }
+  List<Group>? updated;
+  for (var g = 0; g < groups.length; g++) {
+    final group = groups[g];
+    final delays = delayMap[group.testUrl.takeFirstValid([defaultTestUrl])];
+    if (delays == null || delays.isEmpty) {
+      updated?.add(group);
+      continue;
+    }
+    final proxies = group.all;
+    String? selectedName;
+    List<Proxy>? visible;
+    for (var i = 0; i < proxies.length; i++) {
+      final proxy = proxies[i];
+      final delay = delays[proxy.name];
+      if (delay == null || delay > 0) {
+        visible?.add(proxy);
+        continue;
+      }
+      selectedName ??= (allGroups.getGroup(group.name) ?? group)
+          .getCurrentSelectedName(selectedMap[group.name] ?? '');
       // A group's delay is its pick's, and hiding it would take away the only
       // way to choose the group where the mode does not show it on its own.
       if (proxy.name == selectedName ||
-          allGroups.getGroup(proxy.name) != null) {
-        return true;
+          allGroups.getGroup(proxy.name) != null ||
+          _unprobeableProxyTypes.contains(proxy.type)) {
+        visible?.add(proxy);
+        continue;
       }
-      final state = realStates.putIfAbsent(
-        proxy.name,
-        () => computeRealSelectedProxyState(
-          proxy.name,
-          groups: allGroups,
-          selectedMap: selectedMap,
-        ),
-      );
-      if (_unprobeableProxyTypes.contains(proxyTypes[state.proxyName])) {
-        return true;
-      }
-      final testUrl = state.testUrl.takeFirstValid([groupTestUrl]);
-      final delay = delayMap[testUrl]?[state.proxyName];
-      return delay == null || delay > 0;
-    }).toList();
-    return group.copyWith(all: visible.isEmpty ? group.all : visible);
-  }).toList();
+      visible ??= proxies.sublist(0, i);
+    }
+    if (visible == null || visible.isEmpty) {
+      updated?.add(group);
+      continue;
+    }
+    updated ??= groups.sublist(0, g);
+    updated.add(group.copyWith(all: EqualUnmodifiableListView<Proxy>(visible)));
+  }
+  return updated == null ? groups : EqualUnmodifiableListView<Group>(updated);
 }
 
 SelectedProxyState getRealSelectedProxyState(
@@ -224,8 +177,33 @@ DelayState computeProxyDelayState({
   return DelayState(delay: delay ?? 0, group: state.group);
 }
 
-/// Zashboard folder rule: a node group holds only plain nodes; an empty
-/// group counts as a strategy group because it holds no node at all.
+const _builtinOutbounds = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'};
+
+Map<String, ({Proxy proxy, Group group})> _leafNodeEntries({
+  required List<Group> groups,
+  required Set<String> groupNames,
+}) {
+  final entries = <String, ({Proxy proxy, Group group})>{};
+  for (final group in groups) {
+    for (final proxy in group.all) {
+      if (groupNames.contains(proxy.name)) continue;
+      if (_builtinOutbounds.contains(proxy.name)) continue;
+      entries.putIfAbsent(proxy.name, () => (proxy: proxy, group: group));
+    }
+  }
+  return entries;
+}
+
+int countLeafNodes({
+  required List<Group> groups,
+  required Set<String> groupNames,
+}) => _leafNodeEntries(groups: groups, groupNames: groupNames).length;
+
+List<({Proxy proxy, Group group})> flatLeafNodes({
+  required List<Group> groups,
+  required Set<String> groupNames,
+}) => _leafNodeEntries(groups: groups, groupNames: groupNames).values.toList();
+
 bool groupIsNodeOnly(Group group, Set<String> groupNames) {
   if (group.all.isEmpty) return false;
   return group.all.every((proxy) => !groupNames.contains(proxy.name));
@@ -244,27 +222,4 @@ List<Group> filterGroupsByFolder(
       groups.where((group) => groupIsNodeOnly(group, groupNames)).toList(),
     ProxyFolder.leafNodes => const [],
   };
-}
-
-int countAvailableProxies({
-  required Group group,
-  required List<Group> groups,
-  required Map<String, String> selectedMap,
-  required DelayMap delayMap,
-  required String defaultTestUrl,
-}) {
-  var available = 0;
-  for (final proxy in group.all) {
-    final delay = computeProxyDelayState(
-      proxyName: proxy.name,
-      testUrl: group.testUrl.takeFirstValid([defaultTestUrl]),
-      groups: groups,
-      selectedMap: selectedMap,
-      delayMap: delayMap,
-    ).delay;
-    if (delay > 0) {
-      available++;
-    }
-  }
-  return available;
 }

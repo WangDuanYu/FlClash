@@ -1,8 +1,6 @@
 import 'dart:async';
 
 import 'package:fl_clash/common/constant.dart';
-import 'package:fl_clash/common/system.dart';
-import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/plugins/battery.dart';
 import 'package:fl_clash/plugins/wifi_ssid.dart';
 import 'package:fl_clash/providers/app.dart';
@@ -22,178 +20,187 @@ void main() {
     wifiSsidManager.resetForTesting(const AndroidWifiSsidHost());
   });
 
+  group('on-demand domain', () {
+    test('a pasted URL normalizes to the bare domain', () {
+      expect(
+        normalizeOnDemandDomain(' https://User@Example.COM:8443/path?q=1 '),
+        'example.com',
+      );
+      expect(normalizeOnDemandDomain('*.Example.com.'), '*.example.com');
+      expect(normalizeOnDemandDomain('nas.local'), 'nas.local');
+    });
+
+    test('validation rejects what the system cannot match', () {
+      expect(isValidOnDemandDomain('example.com'), isTrue);
+      expect(isValidOnDemandDomain('*.example.com'), isTrue);
+      expect(isValidOnDemandDomain(''), isFalse);
+      expect(isValidOnDemandDomain('-bad.com'), isFalse);
+      expect(isValidOnDemandDomain('bad..com'), isFalse);
+      expect(isValidOnDemandDomain('bad_domain.com'), isFalse);
+    });
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
-  group(
-    'location permission',
-    () {
-      const channel = MethodChannel('$packageName/wifi_ssid');
-      late ProviderContainer container;
-      late List<String> calls;
+  group('location permission', () {
+    const channel = MethodChannel('$packageName/wifi_ssid');
+    late ProviderContainer container;
+    late List<String> calls;
 
-      void answer(Future<Object?> Function(MethodCall call) handler) {
-        messenger.setMockMethodCallHandler(channel, (call) {
-          calls.add(call.method);
-          return handler(call);
-        });
-      }
-
-      ProviderContainer excluding(List<String> ssids) {
-        return ProviderContainer(
-          overrides: [excludeSSIDsProvider.overrideWithValue(ssids)],
-        );
-      }
-
-      LocationPermissions notifier() {
-        return container.read(locationPermissionsProvider.notifier);
-      }
-
-      setUp(() {
-        calls = [];
-        container = excluding(const ['Office Wi-Fi']);
+    void answer(Future<Object?> Function(MethodCall call) handler) {
+      messenger.setMockMethodCallHandler(channel, (call) {
+        calls.add(call.method);
+        return handler(call);
       });
+    }
 
-      tearDown(() {
-        messenger.setMockMethodCallHandler(channel, null);
-        container.dispose();
-      });
+    ProviderContainer excluding(List<String> ssids) {
+      return ProviderContainer(
+        overrides: [excludeSSIDsProvider.overrideWithValue(ssids)],
+      );
+    }
 
-      test('asks for the permission once a network is excluded', () async {
-        answer(
-          (call) async => switch (call.method) {
-            'checkPermission' => 1,
-            _ => 0,
-          },
-        );
+    LocationPermissions notifier() {
+      return container.read(locationPermissionsProvider.notifier);
+    }
 
-        await notifier().refresh();
+    setUp(() {
+      calls = [];
+      container = excluding(const ['Office Wi-Fi']);
+    });
 
-        expect(calls, ['checkPermission', 'requestPermission']);
-        expect(
-          container.read(locationPermissionsProvider),
-          WifiSsidPermission.granted,
-        );
-      });
+    tearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      container.dispose();
+    });
 
-      test('a safe mode build neither checks nor requests location', () async {
-        container.dispose();
-        container = ProviderContainer(
-          overrides: [
-            excludeSSIDsProvider.overrideWithValue(const ['Office Wi-Fi']),
-            safeModeProvider.overrideWithValue(true),
-          ],
-        );
-        answer((_) async => 0);
-
-        await notifier().refresh();
-
-        expect(calls, isEmpty);
-        expect(
-          container.read(locationPermissionsProvider),
-          WifiSsidPermission.denied,
-        );
-      });
-
-      test('nothing is asked while no network is excluded', () async {
-        container.dispose();
-        container = excluding(const []);
-        answer((_) async => 1);
-
-        await notifier().refresh();
-
-        expect(calls, ['checkPermission']);
-      });
-
-      test('auto-requests at most once per session while denied', () async {
-        answer((_) async => 1);
-
-        await notifier().refresh();
-        await notifier().refresh();
-
-        expect(calls.where((call) => call == 'requestPermission').length, 1);
-      });
-
-      test('an empty excluded list re-arms the auto-request', () async {
-        container.dispose();
-        container = ProviderContainer();
-        answer((_) async => 1);
-
-        await notifier().refresh();
-        container.read(excludeSSIDsProvider.notifier).value = const ['Office'];
-        await notifier().refresh();
-        await notifier().refresh();
-        container.read(excludeSSIDsProvider.notifier).value = const [];
-        await notifier().refresh();
-        container.read(excludeSSIDsProvider.notifier).value = const ['Office'];
-        await notifier().refresh();
-
-        expect(calls.where((call) => call == 'requestPermission').length, 2);
-      });
-
-      test('a failed auto-request is retried on the next refresh', () async {
-        answer((call) async {
-          if (call.method == 'requestPermission') {
-            throw PlatformException(code: 'IN_PROGRESS');
-          }
-          return 1;
-        });
-
-        await expectLater(notifier().refresh(), completes);
-        await notifier().refresh();
-
-        expect(calls.where((call) => call == 'requestPermission').length, 2);
-      });
-
-      test(
-        'a check keeps a permanent denial until it sees the grant',
-        () async {
-          container.dispose();
-          container = excluding(const []);
-          var checked = 1;
-          answer(
-            (call) async => switch (call.method) {
-              'requestPermission' => 2,
-              _ => checked,
-            },
-          );
-
-          await notifier().request();
-          await notifier().refresh();
-          expect(
-            container.read(locationPermissionsProvider),
-            WifiSsidPermission.permanentlyDenied,
-          );
-
-          checked = 0;
-          await notifier().refresh();
-          expect(
-            container.read(locationPermissionsProvider),
-            WifiSsidPermission.granted,
-          );
+    test('asks for the permission once a network is excluded', () async {
+      answer(
+        (call) async => switch (call.method) {
+          'checkPermission' => 1,
+          _ => 0,
         },
       );
 
-      test('a request made while one is showing answers null', () async {
-        final prompt = Completer<Object?>();
-        answer((_) => prompt.future);
+      await notifier().refresh();
 
-        final first = notifier().request();
-        final second = await notifier().request();
-        prompt.complete(0);
+      expect(calls, ['checkPermission', 'requestPermission']);
+      expect(
+        container.read(locationPermissionsProvider),
+        WifiSsidPermission.granted,
+      );
+    });
 
-        expect(second, isNull);
-        expect(await first, WifiSsidPermission.granted);
-        expect(calls, ['requestPermission']);
+    test('a Developer build neither checks nor requests location', () async {
+      container.dispose();
+      container = ProviderContainer(
+        overrides: [
+          excludeSSIDsProvider.overrideWithValue(const ['Office Wi-Fi']),
+          isDeveloperBuildProvider.overrideWithValue(true),
+        ],
+      );
+      answer((_) async => 0);
+
+      await notifier().refresh();
+
+      expect(calls, isEmpty);
+      expect(
+        container.read(locationPermissionsProvider),
+        WifiSsidPermission.denied,
+      );
+    });
+
+    test('nothing is asked while no network is excluded', () async {
+      container.dispose();
+      container = excluding(const []);
+      answer((_) async => 1);
+
+      await notifier().refresh();
+
+      expect(calls, ['checkPermission']);
+    });
+
+    test('auto-requests at most once per session while denied', () async {
+      answer((_) async => 1);
+
+      await notifier().refresh();
+      await notifier().refresh();
+
+      expect(calls.where((call) => call == 'requestPermission').length, 1);
+    });
+
+    test('an empty excluded list re-arms the auto-request', () async {
+      container.dispose();
+      container = ProviderContainer();
+      answer((_) async => 1);
+
+      await notifier().refresh();
+      container.read(excludeSSIDsProvider.notifier).value = const ['Office'];
+      await notifier().refresh();
+      await notifier().refresh();
+      container.read(excludeSSIDsProvider.notifier).value = const [];
+      await notifier().refresh();
+      container.read(excludeSSIDsProvider.notifier).value = const ['Office'];
+      await notifier().refresh();
+
+      expect(calls.where((call) => call == 'requestPermission').length, 2);
+    });
+
+    test('a failed auto-request is retried on the next refresh', () async {
+      answer((call) async {
+        if (call.method == 'requestPermission') {
+          throw PlatformException(code: 'IN_PROGRESS');
+        }
+        return 1;
       });
-    },
-    // LocationPermissions.refresh is a no-op where it is unsupported, so
-    // these tests can only run on a mobile or macOS host.
-    skip: system.isMobile || system.isMacOS
-        ? false
-        : 'location permission needs a mobile or macOS host',
-  );
+
+      await expectLater(notifier().refresh(), completes);
+      await notifier().refresh();
+
+      expect(calls.where((call) => call == 'requestPermission').length, 2);
+    });
+
+    test('a check keeps a permanent denial until it sees the grant', () async {
+      container.dispose();
+      container = excluding(const []);
+      var checked = 1;
+      answer(
+        (call) async => switch (call.method) {
+          'requestPermission' => 2,
+          _ => checked,
+        },
+      );
+
+      await notifier().request();
+      await notifier().refresh();
+      expect(
+        container.read(locationPermissionsProvider),
+        WifiSsidPermission.permanentlyDenied,
+      );
+
+      checked = 0;
+      await notifier().refresh();
+      expect(
+        container.read(locationPermissionsProvider),
+        WifiSsidPermission.granted,
+      );
+    });
+
+    test('a request made while one is showing answers null', () async {
+      final prompt = Completer<Object?>();
+      answer((_) => prompt.future);
+
+      final first = notifier().request();
+      final second = await notifier().request();
+      prompt.complete(0);
+
+      expect(second, isNull);
+      expect(await first, WifiSsidPermission.granted);
+      expect(calls, ['requestPermission']);
+    });
+  });
 
   group('battery optimization', () {
     const methodChannel = MethodChannel('$packageName/battery');
@@ -317,84 +324,4 @@ void main() {
       expect(listening, isFalse);
     });
   });
-
-  group('ssid direct override', () {
-    late _StubSsidDirectOverride stub;
-    late ProviderContainer container;
-
-    SsidDirectOverride notifier() =>
-        container.read(ssidDirectOverrideProvider.notifier);
-
-    setUp(() {
-      stub = _StubSsidDirectOverride();
-      container = ProviderContainer(
-        overrides: [ssidDirectOverrideProvider.overrideWith(() => stub)],
-      );
-    });
-
-    tearDown(() {
-      container.dispose();
-    });
-
-    test('starts inactive and takes an active override on refresh', () async {
-      expect(container.read(ssidDirectOverrideProvider), (
-        active: false,
-        restoreMode: null,
-      ));
-      await pumpEventQueue();
-      stub.next = (active: true, restoreMode: Mode.rule);
-
-      await notifier().refresh();
-
-      expect(container.read(ssidDirectOverrideProvider), (
-        active: true,
-        restoreMode: Mode.rule,
-      ));
-    });
-
-    test('an unchanged override leaves the state alone', () async {
-      stub.next = (active: true, restoreMode: Mode.rule);
-      await notifier().refresh();
-      final first = container.read(ssidDirectOverrideProvider);
-
-      await notifier().refresh();
-
-      expect(container.read(ssidDirectOverrideProvider), first);
-    });
-
-    test('a cleared override returns to inactive', () async {
-      stub.next = (active: true, restoreMode: Mode.rule);
-      await notifier().refresh();
-      stub.next = (active: false, restoreMode: null);
-
-      await notifier().refresh();
-
-      expect(container.read(ssidDirectOverrideProvider), (
-        active: false,
-        restoreMode: null,
-      ));
-    });
-
-    test('coming back to the app re-reads the override', () async {
-      container.read(ssidDirectOverrideProvider);
-      await pumpEventQueue();
-      stub.next = (active: true, restoreMode: Mode.global);
-
-      container.read(appVisibleProvider.notifier).value = false;
-      container.read(appVisibleProvider.notifier).value = true;
-      await pumpEventQueue();
-
-      expect(container.read(ssidDirectOverrideProvider), (
-        active: true,
-        restoreMode: Mode.global,
-      ));
-    });
-  });
-}
-
-class _StubSsidDirectOverride extends SsidDirectOverride {
-  ({bool active, Mode? restoreMode}) next = (active: false, restoreMode: null);
-
-  @override
-  Future<({bool active, Mode? restoreMode})> readOverride() async => next;
 }

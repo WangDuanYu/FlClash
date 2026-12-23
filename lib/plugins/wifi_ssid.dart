@@ -1,9 +1,9 @@
 import 'package:fl_clash/common/common.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:rust_api/rust_api.dart' as rust;
+import 'package:native/native.dart' as rust;
 
-export 'package:rust_api/rust_api.dart' show WifiSsidPermission;
+export 'package:native/native.dart' show WifiSsidPermission;
 
 abstract interface class WifiSsidHost {
   Future<String?> getSsid();
@@ -47,10 +47,44 @@ class AndroidWifiSsidHost implements WifiSsidHost {
   }
 }
 
-/// iOS answers from the app's `WifiSsidPlugin` on the bare `wifi_ssid`
-/// channel, sharing the Android host's calls and permission decode.
-class IosWifiSsidHost extends AndroidWifiSsidHost {
-  const IosWifiSsidHost() : super(const MethodChannel('wifi_ssid'));
+/// iOS answers from `ServiceChannel` (`NEHotspotNetwork` plus the
+/// location permission that gates it), with Android's permission codes.
+class IosWifiSsidHost implements WifiSsidHost {
+  final MethodChannel _channel;
+
+  const IosWifiSsidHost([
+    this._channel = const MethodChannel('$packageName/service'),
+  ]);
+
+  @override
+  Future<String?> getSsid() => _channel.invokeMethod<String>('wifiSsid');
+
+  @override
+  Future<rust.WifiSsidPermission> checkPermission() async {
+    return _decode(
+      await _channel.invokeMethod<int>('wifiSsidPermission'),
+    );
+  }
+
+  @override
+  Future<rust.WifiSsidPermission> requestPermission() async {
+    return _decode(
+      await _channel.invokeMethod<int>('requestWifiSsidPermission'),
+    );
+  }
+
+  rust.WifiSsidPermission _decode(int? value) {
+    return switch (value) {
+      0 => rust.WifiSsidPermission.granted,
+      2 => rust.WifiSsidPermission.permanentlyDenied,
+      null || 1 => rust.WifiSsidPermission.denied,
+      _ => throw PlatformException(
+        code: 'INVALID_PERMISSION_STATE',
+        message: 'ServiceChannel returned an invalid permission state.',
+        details: value,
+      ),
+    };
+  }
 }
 
 class _RustWifiSsidHost implements WifiSsidHost {
@@ -70,8 +104,8 @@ class _RustWifiSsidHost implements WifiSsidHost {
   }
 }
 
-/// Android and iOS answer from the app's `WifiSsidPlugin`, the desktop from
-/// rust_api's `wifi` module.
+/// Android answers from the app's `WifiSsidPlugin`, the desktop from
+/// `native`'s `wifi` module.
 class WifiSsidManager {
   WifiSsidManager._();
 

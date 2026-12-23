@@ -1,23 +1,6 @@
-# FlClash iOS port — Codemagic build config.
-#
-# Builds the unsigned FlClash iOS .ipa on Codemagic's free Mac mini M2
-# runner. This is the working build line: builds #1 and #2 SUCCEEDED
-# on this file (2026-11-10, repo WWW-MuYu-Love/FlClash). The .ipa is
-# kept as a Codemagic build artifact for sideloading.
-#
-# TWO workflows:
-#   1. flclash-ios (unsigned) — the baseline. Publishes the IPA to the
-#      v<version>-ios GitHub Release via .github/publish_codemagic.sh
-#      (needs GH_TOKEN; the script skips gracefully when it is unset).
-#   2. flclash-ios-signed — STAGED TEMPLATE, commented out. Uncomment
-#      only once the signing mechanism is decided (see the block below).
-#      No App Store in either workflow.
-#
-# Toolchain (pinned per workflow): Flutter 3.50.0, Xcode 26.3. Go and
-# Rust are installed by the scripts when missing (Go via brew, Rust via
-# rustup + aarch64-apple-ios). The build follows the reference fork's
-# flow: `dart setup.dart ios --no-codesign`
-# (chenx-dust/FlClash-Patched, CI on macos-26).
+# FlClash iOS port — Codemagic build config (0.9.7-pre.2 / Concord core).
+# Unsigned IPA; signing happens on device via SideKite.
+# Manual/API triggering only (shared free minutes).
 
 workflows:
   flclash-ios:
@@ -25,216 +8,203 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
-      # The default variable group, which holds GH_TOKEN (the secret
-      # the publish step uses to upload the IPA to GitHub Releases).
-      # Without this groups entry the workflow gets no variables from
-      # the UI at all, so the publish step would see GH_TOKEN as unset
-      # and skip the upload.
       groups:
         - default
       flutter: 3.50.0
       xcode: 26.3
       cocoapods: default
-      # GH_TOKEN is an optional secret (default group): the publish step
-      # uses it to upload the IPA to GitHub Releases, and skips the
-      # upload when it is unset. No signing credentials, no App Store key.
-    # No `triggering:` section on purpose: builds start MANUALLY from the
-    # Codemagic UI or via the REST API only. Push auto-trigger would burn
-    # the shared 500 min/month free allowance on every commit.
-    # To enable push builds later, add:
-    #   triggering:
-    #     events:
-    #       - push
-    #     branch_patterns:
-    #       - pattern: main
-    #         include: true
-    #     cancel_previous_builds: true
-    # ...and set up the webhook (Codemagic UI: app > Webhooks, or the
-    # GitHub App must have access to WWW-MuYu-Love/FlClash).
     scripts:
       - name: Init submodules
         script: |
-          git submodule update --init --recursive || true
-      - name: Pin submodules (snapshot-push branch only)
-        script: |
-          # The sync-upstream-single-core branch was pushed with the
-          # connector snapshot push, which cannot carry submodule pointer
-          # updates or file deletions. Pin the two submodules to the SHAs
-          # the local merge recorded, otherwise the build checks out the
-          # old prism_ui / Clash.Meta and fails to compile. Remove this
-          # step once the branch is pushed with real git history.
-          git -C plugins/prism_ui fetch origin --depth 1 cae9a43572bddb9b20b9350ef7fde3f434a758c7 || git -C plugins/prism_ui fetch origin
-          git -C plugins/prism_ui checkout cae9a43572bddb9b20b9350ef7fde3f434a758c7
-          git -C core/Clash.Meta fetch origin --depth 1 fea29264f541cba170bb8b7dda84697aa1dbcc3b || git -C core/Clash.Meta fetch origin
-          git -C core/Clash.Meta checkout fea29264f541cba170bb8b7dda84697aa1dbcc3b
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --recursive
+          # Usage ledger carries policy/rule/hits for the statistics page;
+          # the concord submodule itself stays pristine upstream.
+          git -C concord apply ../ios/patches/concord-usage-rule-policy.patch
+          # iOS process-owner lookup (jailbreak/TrollStore app attribution;
+          # sandboxed installs probe once a minute and fall back silently).
+          git -C concord apply ../ios/patches/concord-ios-process-owner.patch
+          # Reflect 10.7.0.1 to this device for local installers.
+          git -C concord apply ../ios/patches/concord-ios-loopback.patch
+          # One persistent MITM CA named FlClash CA.
+          git -C concord apply ../ios/patches/concord-ios-mitm-ca.patch
       - name: Toolchain versions
         script: |
           flutter --version
-          dart --version
           xcodebuild -version
-          go version || echo "Go NOT preinstalled — will install below"
-          cargo --version || echo "Rust NOT preinstalled — will install below"
-          rustc --version || true
-      - name: Ensure Go (hook builds the mihomo core with CGO)
-        script: |
-          # core/go.mod needs go 1.27; the image ships an older Go.
-          GO_VER=1.27.1
-          if ! go version 2>/dev/null | grep -q "go$GO_VER"; then
-            curl -sSfL "https://go.dev/dl/go$GO_VER.darwin-arm64.tar.gz" -o /tmp/go.tgz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf /tmp/go.tgz
-            echo "PATH=/usr/local/go/bin:$PATH" >> "$CM_ENV"
-            export PATH="/usr/local/go/bin:$PATH"
-          fi
-          go version
-      - name: Ensure Rust (hook builds the Rust helper for iOS)
+          cargo --version || echo "Rust NOT preinstalled"
+      - name: Ensure Rust iOS target
         script: |
           if ! command -v cargo >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
+          # Must run inside concord/: its rust-toolchain.toml pins the
+          # channel, and the iOS target has to land on that toolchain.
+          cd concord
+          rustup toolchain install
           rustup target add aarch64-apple-ios
-          cargo --version
+          rustup target list --installed | grep -x aarch64-apple-ios
           rustc --version
+          cargo --version
+          # The native plugin's build hook compiles its Rust crate for
+          # iOS inside Xcode's Run Script phase, on its own pinned
+          # toolchain (plugins/native/rust/rust-toolchain.toml), whose
+          # targets list has no iOS entry. Without this the hook dies
+          # with E0463 (can't find crate for `core`).
+          cd ../plugins/native/rust
+          rustup toolchain install
+          rustup target add aarch64-apple-ios
+          rustup target list --installed | grep -x aarch64-apple-ios
+          rustc --version
+      - name: Build Concord iOS static library
+        script: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          cd concord
+          # concord-ios is the only host bin that does not enable the
+          # engine's script feature (android/desktop/ohos all do), so a
+          # profile with an override script fails apply with "this build
+          # of the core runs no scripts" and falls back to refuse-all.
+          # Enable it for the iOS build; the submodule stays pristine.
+          sed -i '' 's/^concord-engine = { workspace = true }$/concord-engine = { workspace = true, features = ["script"] }/' bins/ios/Cargo.toml
+          grep -q 'concord-engine = { workspace = true, features = \["script"\] }' bins/ios/Cargo.toml
+          # rquickjs-sys ships no pre-generated bindings for
+          # aarch64-apple-ios, so the script engine only compiles with
+          # bindgen generating them at build time -- which is why
+          # concord-mitm enables it for android/ohos. Add ios to that
+          # cfg, point bindgen at the iPhoneOS sysroot, and make sure
+          # clang-sys can find Xcode's libclang.
+          sed -i '' 's/cfg(any(target_os = "android", target_env = "ohos"))/cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))/' crates/mitm/Cargo.toml
+          grep -q 'cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))' crates/mitm/Cargo.toml
+          # The embedded CA bundle ships empty and iOS system roots
+          # read back empty (certs.rs has no ios branch), so the core
+          # trusts nothing: probes, provider and geo downloads all
+          # fail certificate verification. Fill the bundle with the
+          # Mozilla roots for the iOS build.
+          curl -fsSL https://curl.se/ca/cacert.pem -o assets/ca-certificates.crt
+          test "$(grep -c 'BEGIN CERTIFICATE' assets/ca-certificates.crt)" -gt 100
+          # HostProfile::ios() disables MITM upstream; the formal
+          # release runs it, so enable it for the iOS build.
+          sed -i '' 's/mitm: false/mitm: true/' crates/engine/src/host.rs
+          grep -q 'mitm: true' crates/engine/src/host.rs
+          sed -i '' 's/assert!(!ios.mitm)/assert!(ios.mitm)/' crates/engine/src/host.rs
+          # resident_memory/process_memory have no ios branch, so
+          # core.stats.rss reads 0 and the memory card loses the
+          # extension process. Reuse the Apple TASK_VM_INFO
+          # footprint process_memory_footprint already reads; on
+          # iOS that is the jetsam accounting the extension lives
+          # under.
+          test "$(grep -c '^    0$' crates/platform/src/mem.rs)" = 1
+          test "$(grep -c '^    (resident_memory(), ProcessMemory::default())$' crates/platform/src/mem.rs)" = 1
+          sed -i '' 's|^    0$|    process_memory_footprint().unwrap_or(0)|' crates/platform/src/mem.rs
+          sed -i '' 's|^    (resident_memory(), ProcessMemory::default())$|    (resident_memory(), ProcessMemory { physical_footprint_bytes: process_memory_footprint(), ..Default::default() })|' crates/platform/src/mem.rs
+          grep -q 'process_memory_footprint().unwrap_or(0)' crates/platform/src/mem.rs
+          grep -qF '(resident_memory(), ProcessMemory { physical_footprint_bytes:' crates/platform/src/mem.rs
+          export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)"
+          XCODE_LIBCLANG="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          if [ -f "$XCODE_LIBCLANG/libclang.dylib" ]; then
+            export LIBCLANG_PATH="$XCODE_LIBCLANG"
+          fi
+          cargo build -p concord-ios --release --target aarch64-apple-ios
+          cd ..
+          mkdir -p ios/Frameworks
+          cp concord/target/aarch64-apple-ios/release/libconcord_ios.a ios/Frameworks/
+          ls -lh ios/Frameworks/libconcord_ios.a
       - name: Flutter pub get
         script: |
           flutter pub get
-      - name: Build unsigned iOS IPA
+      - name: Build unsigned iOS app
         script: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          # setup.dart downloads GeoData, writes env.json, runs the Flutter
-          # iOS build (the Dart build hook compiles the Go core + Rust
-          # helper), and packages the .ipa via flutter_distributor.
-          # --no-codesign: arm64 device IPA, no provisioning/certificate.
-          # Bundle ID comes from the Xcode project in the repo; pass
-          # --ios-bundle-id <id> here only if the first build complains
-          # about a missing/placeholder bundle ID.
-          dart setup.dart ios --no-codesign --verbose > build-ios.log 2>&1 || true
-          if ! find dist -name '*.ipa' 2>/dev/null | grep -q .; then
-            echo "--- Xcode errors ---"
-            grep -n -i -E "Exception|error:|failed|panic:|cannot |requires go" build-ios.log | grep -v -E "^\s*[0-9]+:\s*$" | head -150
-            echo "--- context before the failed phase ---"
+          # Generate Flutter xcconfig / ephemeral Swift package only, then
+          # build with xcodebuild and signing fully disabled so Xcode does
+          # not require a Development Team or provisioning profile.
+          # Ad-hoc resign with entitlements happens in the next step.
+          # 正式版（main）水印显示 PRO、默认正式更新渠道；预览版显示 PRE。
+          VER=$(grep -m1 '^version:' pubspec.yaml | sed 's/^version: *//;s/+.*//')
+          if [ "$CM_BRANCH" = "main" ]; then
+            APP_ENV=stable; RELEASE_TAG="v${VER}-ios"
+          else
+            APP_ENV=pre; RELEASE_TAG="v${VER}-ios.preview"
+          fi
+          echo "构建环境 APP_ENV=$APP_ENV RELEASE_TAG=$RELEASE_TAG 分支=$CM_BRANCH"
+          flutter build ios --release --no-codesign --config-only --dart-define=APP_ENV=$APP_ENV --dart-define=RELEASE_TAG=$RELEASE_TAG
+          set +e
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/ios-derived \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            build > build-ios.log 2>&1
+          XCODE_EXIT=$?
+          set -e
+          APP_SRC=build/ios-derived/Build/Products/Release-iphoneos/Runner.app
+          # A failed Run Script phase still leaves a Runner.app shell
+          # behind, so directory existence proves nothing: the build
+          # must have exited 0, logged BUILD SUCCEEDED, and produced
+          # the app binary, Flutter App.framework and the NECore
+          # extension. Anything less fails here instead of packaging
+          # and publishing a broken IPA as a success.
+          if [ "$XCODE_EXIT" -ne 0 ] \
+            || ! grep -q "BUILD SUCCEEDED" build-ios.log \
+            || [ ! -x "$APP_SRC/Runner" ] \
+            || [ ! -f "$APP_SRC/Frameworks/App.framework/App" ] \
+            || [ ! -d "$APP_SRC/PlugIns/NECore.appex" ] \
+            || [ ! -d "$APP_SRC/PlugIns/FlClashWidget.appex" ]; then
+            echo "xcodebuild failed (exit $XCODE_EXIT) or app bundle incomplete"
+            grep -n -i -E "error:|failed|panic:" build-ios.log | head -150
             L=$(grep -n "PhaseScriptExecution failed" build-ios.log | head -1 | cut -d: -f1)
-            [ -n "$L" ] && sed -n "$((L>200?L-200:1)),${L}p" build-ios.log
-            echo "--- last 120 lines ---"
+            if [ -n "$L" ]; then
+              sed -n "$((L>200?L-200:1)),${L}p" build-ios.log
+            fi
             tail -120 build-ios.log
             exit 1
           fi
-          tail -40 build-ios.log
-          echo "--- dist/ contents ---"
-          find dist -type f | head -50
-      - name: Stage IPA artifact
+          mkdir -p build/ios/iphoneos
+          rm -rf build/ios/iphoneos/Runner.app
+          cp -R "$APP_SRC" build/ios/iphoneos/
+          tail -20 build-ios.log
+      - name: Ad-hoc resign and package IPA
         script: |
-          IPA_PATH=$(find dist -name '*.ipa' | head -n 1)
-          if [ -z "$IPA_PATH" ]; then
-            echo "ERROR: no .ipa found under dist/ — see previous step's listing"
-            exit 1
-          fi
-          echo "Found IPA: $IPA_PATH"
-          cp "$IPA_PATH" ./FlClash-unsigned.ipa
+          APP=build/ios/iphoneos/Runner.app
+          find "$APP" -name embedded.mobileprovision -delete
+          # Sign extension first, then the app, with the repo entitlements
+          # (APP_BUNDLE_ID placeholder expanded).
+          for BUNDLE in "$APP/PlugIns"/*.appex "$APP"; do
+            [ -d "$BUNDLE" ] || continue
+            case "$BUNDLE" in
+              *NECore*) ENT=ios/NECore/NECore.entitlements ;;
+              # The widget extension carries only the App Group; the
+              # Runner entitlements would hand it the packet-tunnel
+              # and Wi-Fi capabilities it must not claim.
+              *FlClashWidget*) ENT=ios/Widget/FlClashWidget.entitlements ;;
+              *) ENT=ios/Runner/Runner.entitlements ;;
+            esac
+            sed 's/$(APP_BUNDLE_ID)/love.muyu.flclash/g' "$ENT" > /tmp/ent.plist
+            codesign --force --sign - --entitlements /tmp/ent.plist "$BUNDLE"
+          done
+          rm -rf Payload FlClash-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload FlClash-unsigned.ipa
           ls -lh FlClash-unsigned.ipa
+          # Never publish an IPA that is missing the app binary or the
+          # tunnel extension.
+          unzip -l FlClash-unsigned.ipa > /tmp/ipa-contents.txt
+          grep -q "Payload/Runner.app/Runner$" /tmp/ipa-contents.txt
+          grep -q "Payload/Runner.app/PlugIns/NECore.appex/NECore$" /tmp/ipa-contents.txt
+          grep -q "Payload/Runner.app/PlugIns/FlClashWidget.appex/FlClashWidget$" /tmp/ipa-contents.txt
+          grep -q "Payload/Runner.app/Frameworks/App.framework/App$" /tmp/ipa-contents.txt
       - name: Publish to GitHub Releases
         script: |
           bash .github/publish_codemagic.sh
     artifacts:
       - FlClash-unsigned.ipa
       - build-ios.log
-
-  # ---------------------------------------------------------------------------
-  # STAGED TEMPLATE — SIGNED WORKFLOW. DO NOT UNCOMMENT UNTIL THE
-  # SIGNING MECHANISM IS KNOWN.
-  #
-  # SIGNING STATUS (2026-11-08 ~17:17): Campbell confirmed his signing
-  # CAN carry the packet-tunnel-provider entitlement ("可以") — the
-  # signing blocker is CLEARED and the tunnel should be able to run.
-  # What is still unknown is the MECHANISM: does he sign the IPA himself
-  # on his end (then deliver the UNSIGNED ipa), or does Codemagic sign it
-  # (then this workflow is needed, plus team ID / certificate /
-  # provisioning profile inputs)? Do NOT ask him for credential values —
-  # the parent collects those through the secure flow, never in chat.
-  #
-  # When the mechanism is known, uncomment this workflow and fill in:
-  #   (a) distribution_type — development | ad_hoc | enterprise | app_store
-  #       (pick from what his signing actually is; App Store is NOT the
-  #       plan — do not use app_store unless he explicitly orders it)
-  #   (b) bundle_identifier — must match the Xcode project AND the
-  #       provisioning profile (proposed: love.muyu.flclash — confirm
-  #       against the port plan's identifier proposal first)
-  #   (c) Code signing identities in the Codemagic UI (app > Code signing
-  #       identities): upload his certificate (.p12 + password) and the
-  #       provisioning profile. NEVER put certificate/profile material in
-  #       this yaml or in git. The profile MUST include the
-  #       packet-tunnel-provider entitlement and the App Group, or the
-  #       tunnel will not start on device.
-  #   (d) setup.dart signed invocation — confirm against setup.dart's
-  #       options once the port plan lands: the signed build is
-  #       `dart setup.dart ios` (no --no-codesign), possibly with
-  #       --ios-development-team <TEAM_ID> / --ios-bundle-id <id>.
-  #       If setup.dart cannot consume Codemagic signing, the fallback is
-  #       a plain `flutter build ipa` with an export options plist —
-  #       decide from the first unsigned build's log + setup.dart source.
-  #
-  # flclash-ios-signed:
-  #   name: FlClash iOS (signed)
-  #   instance_type: mac_mini_m2
-  #   max_build_duration: 120
-  #   environment:
-  #     flutter: 3.50.0
-  #     xcode: 26.3
-  #     cocoapods: default
-  #     ios_signing:
-  #       distribution_type: ad_hoc        # <-- FILL IN (a)
-  #       bundle_identifier: love.muyu.flclash  # <-- FILL IN (b), must match profile
-  #   # No `triggering:` — manual/API starts only (same reason as above).
-  #   scripts:
-  #     - name: Init submodules
-  #       script: |
-  #         git submodule update --init --recursive || true
-  #     - name: Toolchain versions
-  #       script: |
-  #         flutter --version
-  #         dart --version
-  #         xcodebuild -version
-  #         go version || echo "Go NOT preinstalled — will install below"
-  #         cargo --version || echo "Rust NOT preinstalled — will install below"
-  #         rustc --version || true
-  #     - name: Ensure Go (hook builds the mihomo core with CGO)
-  #       script: |
-  #         if ! command -v go >/dev/null 2>&1; then
-  #           brew install go
-  #         fi
-  #         go version
-  #     - name: Ensure Rust (hook builds the Rust helper for iOS)
-  #       script: |
-  #         if ! command -v cargo >/dev/null 2>&1; then
-  #           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-  #         fi
-  #         export PATH="$HOME/.cargo/bin:$PATH"
-  #         rustup target add aarch64-apple-ios
-  #         cargo --version
-  #         rustc --version
-  #     - name: Flutter pub get
-  #       script: |
-  #         flutter pub get
-  #     - name: Build SIGNED iOS IPA
-  #       script: |
-  #         export PATH="$HOME/.cargo/bin:$PATH"
-  #         # Signed build: setup.dart WITHOUT --no-codesign. Confirm the
-  #         # exact flags against setup.dart source once the port plan
-  #         # lands (see (d) above). Codemagic injects the signing
-  #         # identity/profile from the UI into the Xcode build.
-  #         dart setup.dart ios
-  #         echo "--- dist/ contents ---"
-  #         find dist -type f | head -50
-  #     - name: Stage IPA artifact
-  #       script: |
-  #         IPA_PATH=$(find dist -name '*.ipa' | head -n 1)
-  #         if [ -z "$IPA_PATH" ]; then
-  #           echo "ERROR: no .ipa found under dist/ — see previous step's listing"
-  #           exit 1
-  #         fi
-  #         echo "Found IPA: $IPA_PATH"
-  #         cp "$IPA_PATH" ./FlClash-signed.ipa
-  #         ls -lh FlClash-signed.ipa
-  #   artifacts:
-  #     - FlClash-signed.ipa

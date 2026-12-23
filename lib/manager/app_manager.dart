@@ -4,6 +4,7 @@ import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/common/system_dns.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
+import 'package:fl_clash/plugins/ios_service.dart';
 import 'package:fl_clash/providers/mitm.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
@@ -33,8 +34,16 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
     scheduleMicrotask(() {
       if (mounted) {
         _updateVisible(WidgetsBinding.instance.lifecycleState);
+        // The connectivity stream never fires on iOS, so without this
+        // the intranet IP stays unset there.
+        unawaited(ref.read(systemActionProvider.notifier).updateLocalIp());
       }
     });
+    ref.listenManual(
+      appSettingProvider.select((state) => state.hapticFeedback),
+      (_, next) => Haptics.enabled = next,
+      fireImmediately: true,
+    );
     ref.listenManual(configProvider, (prev, next) {
       if (prev != next) {
         ref.read(storeActionProvider.notifier).savePreferencesDebounce();
@@ -57,30 +66,84 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
         ref.read(proxiesActionProvider.notifier).updateGroupsDebounce();
       }
     });
-    // The extension enforces an SSID direct override without the app
-    // running; push the effective mode to it, so the probes stop showing
-    // the proxied records. The stored config is untouched: the override
-    // lives in the effective patch config and lifts itself on the next
-    // push once it ends.
-    ref.listenManual(ssidDirectOverrideProvider, (prev, next) {
+    ref.listenManual(suspendProvider, (prev, next) {
       if (prev != next) {
-        unawaited(ref.read(setupActionProvider.notifier).pushCurrentMode());
+        ref.read(setupActionProvider.notifier).syncSuspend();
       }
     });
-    // The exclude-SSID actions are enforced by the native side so they
-    // keep working when this app is killed in the background: the system
-    // disconnects the VPN on the disconnect SSIDs via on-demand rules, and
-    // the extension switches the core to direct on the direct SSIDs. The
-    // lists and the controller secret reach them through the shared state.
-    if (system.isMacOS && !safeModeBuild) {
+    ref.listenManual(ignoredInboundsProvider, (_, next) {
+      if (next != null) {
+        _showIgnoredInbounds(next);
+      }
+    });
+    if (system.isIOS) {
+      // Follow theme color and light/dark with the home-screen icon. iOS
+      // confirms every alternate-icon switch with its own alert, so this
+      // only fires on a real change while the app is in front; a change
+      // made in the background is caught up on resume below.
+      ref.listenManual(currentBrightnessProvider, (prev, next) {
+        if (prev == null || prev == next) {
+          return;
+        }
+        _syncAppIcon();
+      });
+      ref.listenManual(
+        themeSettingProvider.select((state) => state.primaryColor),
+        (prev, next) {
+          if (prev != next) {
+            _syncAppIcon();
+          }
+        },
+      );
+      ref.listenManual(
+        themeSettingProvider.select((state) => state.appIconFollowAppearance),
+        (prev, next) {
+          if (next && prev == false) {
+            _syncAppIcon();
+          }
+        },
+      );
+    }
+    if (system.isMacOS && !developerBuild) {
       unawaited(restoreLegacySystemDns());
     }
+  }
+
+  void _syncAppIcon() {
+    if (!system.isIOS ||
+        !ref.read(themeSettingProvider).appIconFollowAppearance ||
+        !ref.read(appVisibleProvider)) {
+      return;
+    }
+    unawaited(
+      iosServiceChannel.syncAlternateIconTheme(
+        primaryColor: ref.read(themeSettingProvider).primaryColor,
+        brightness: ref.read(currentBrightnessProvider),
+      ),
+    );
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _showIgnoredInbounds(IgnoredInboundsNotice notice) {
+    dialogs.showBanner(
+      currentAppLocalizations.ignoredInbounds(notice.count),
+      level: BannerLevel.warning,
+      onTap: () => _editProfile(notice.profileId),
+    );
+  }
+
+  void _editProfile(int profileId) {
+    final context = rootNavigatorKey.currentContext;
+    final profile = ref.read(profilesProvider).getProfile(profileId);
+    if (context == null || profile == null) {
+      return;
+    }
+    unawaited(navigationPort?.editProfile(context, profile));
   }
 
   void _updateVisible(AppLifecycleState? state) {
@@ -96,10 +159,11 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
   Future<void> didChangeAppLifecycleState(AppLifecycleState state) async {
     _updateVisible(state);
     if (state == AppLifecycleState.resumed) {
+      _syncAppIcon();
+      unawaited(ref.read(systemActionProvider.notifier).updateLocalIp());
       unawaited(ref.read(locationPermissionsProvider.notifier).refresh());
-      unawaited(ref.read(ssidDirectOverrideProvider.notifier).refresh());
       // A certificate removed meanwhile stops decryption before the next start.
-      if (mitmFeature && ref.read(patchClashConfigProvider).mitm.enable) {
+      if (ref.read(patchClashConfigProvider).mitm.enable) {
         unawaited(ref.read(mitmTrustStateProvider.notifier).refresh());
       }
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -127,34 +191,36 @@ class AppEnvManager extends ConsumerWidget {
 
   const AppEnvManager({super.key, required this.child});
 
-  String? _bannerMessage({
-    required bool safeMode,
-    required bool showEnvBanner,
-  }) {
-    if (safeMode) {
-      return 'SAFE MODE';
+  String? _bannerMessage({required bool developerBuild}) {
+    if (developerBuild) {
+      return 'DEVELOPER';
     }
-    if (!showEnvBanner || !globalState.isPre) {
-      return null;
+    if (kDebugMode) {
+      return 'DEBUG';
     }
-    return kDebugMode ? 'DEBUG' : globalState.appEnv.toUpperCase();
+    return globalState.appEnv == 'stable'
+        ? 'PRO'
+        : globalState.appEnv.toUpperCase();
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final message = _bannerMessage(
-      safeMode: ref.watch(safeModeProvider),
-      showEnvBanner: ref.watch(
-        appSettingProvider.select((state) => state.showEnvBanner),
-      ),
+      developerBuild: ref.watch(isDeveloperBuildProvider),
     );
-    if (message == null) {
+    final theme = ref.watch(themeSettingProvider);
+    if (message == null || !theme.envWatermark) {
       return child;
     }
+    final color = theme.envWatermarkFollowTheme
+        ? Color(theme.primaryColor ?? defaultThemeColor)
+        : theme.envWatermarkColor != null
+        ? Color(theme.envWatermarkColor!)
+        : const Color(defaultThemeColor);
     return Banner(
       message: message,
       location: BannerLocation.topEnd,
-      color: context.colorScheme.primary,
+      color: color,
       child: child,
     );
   }
@@ -202,6 +268,28 @@ class _Sidebar extends ConsumerWidget {
         isMacOS: system.isMacOS,
         version: version,
       ),
+    );
+  }
+}
+
+class _SidePaddingRemoved extends StatelessWidget {
+  const _SidePaddingRemoved({
+    required this.left,
+    required this.right,
+    required this.child,
+  });
+
+  final bool left;
+  final bool right;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return MediaQuery.removePadding(
+      context: context,
+      removeLeft: left,
+      removeRight: right,
+      child: child,
     );
   }
 }
@@ -262,10 +350,9 @@ class AppSidebarContainer extends ConsumerWidget {
                   ? chrome.withValues(alpha: backdropOpacity)
                   : chrome,
               shape: BorderDirectional(end: Divider.createBorderSide(context)),
-              child: MediaQuery.removePadding(
-                context: context,
-                removeLeft: !isLtr,
-                removeRight: isLtr,
+              child: _SidePaddingRemoved(
+                left: !isLtr,
+                right: isLtr,
                 child: _Sidebar(
                   items: navigationItems,
                   currentIndex: currentIndex,
@@ -281,10 +368,9 @@ class AppSidebarContainer extends ConsumerWidget {
               child: LayoutBuilder(
                 builder: (_, constraints) {
                   _updateSideBarWidth(ref, constraints.maxWidth);
-                  return MediaQuery.removePadding(
-                    context: context,
-                    removeLeft: hasSidebar && isLtr,
-                    removeRight: hasSidebar && !isLtr,
+                  return _SidePaddingRemoved(
+                    left: hasSidebar && isLtr,
+                    right: hasSidebar && !isLtr,
                     child: child,
                   );
                 },

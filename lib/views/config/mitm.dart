@@ -1,17 +1,18 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/common/mitm_trust.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/form/form.dart';
-import 'package:fl_clash/features/mitm/restart_tip.dart';
 import 'package:fl_clash/l10n/l10n.dart';
 import 'package:fl_clash/models/models.dart';
-import 'package:fl_clash/plugins/app.dart';
+import 'package:fl_clash/providers/app.dart';
+import 'package:fl_clash/providers/config.dart';
+import 'package:fl_clash/providers/database.dart';
 import 'package:fl_clash/providers/mitm.dart';
-import 'package:fl_clash/providers/providers.dart';
-import 'package:fl_clash/state.dart';
+import 'package:fl_clash/providers/state.dart';
+import 'package:fl_clash/views/config/mitm_hosts.dart';
+import 'package:fl_clash/views/config/mitm_certificate.dart';
+import 'package:fl_clash/views/config/mitm_modules.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
@@ -21,561 +22,88 @@ void _updateMitm(WidgetRef ref, Mitm Function(Mitm) update) {
   ref
       .read(patchClashConfigProvider.notifier)
       .update((state) => state.copyWith(mitm: update(state.mitm)));
-  showMitmRestartTip(ref, currentAppLocalizations.vpnConfigChangeDetected);
 }
 
 ConfigWriter<T> _mitmWriter<T>(Mitm Function(Mitm, T) update) {
   return (ref, value) => _updateMitm(ref, (state) => update(state, value));
 }
 
-Future<bool> _generateCertificate(MitmCa ca, String title) async {
-  final res = await globalState.loadingRun<bool>(
-    () async {
-      await ca.generate();
-      return true;
-    },
-    tag: LoadingTag.mitm,
-    title: title,
-  );
-  return res == true;
-}
-
-class MitmOptionsView extends ConsumerStatefulWidget {
-  const MitmOptionsView({super.key, required this.isAndroid, this.isIOS});
-
-  final bool isAndroid;
-  final bool? isIOS;
+class MitmOptionsView extends StatelessWidget {
+  const MitmOptionsView({super.key});
 
   @override
-  ConsumerState<MitmOptionsView> createState() => _MitmOptionsViewState();
-}
-
-class _MitmOptionsViewState extends ConsumerState<MitmOptionsView>
-    with RouteSettledMixin<MitmOptionsView> {
-  late final AppLifecycleListener _lifecycle;
-
-  bool get isAndroid => widget.isAndroid;
-
-  bool get isIOS => widget.isIOS ?? system.isIOS;
-
-  @override
-  void initState() {
-    super.initState();
-    // The user may come back from installing the certificate in Settings.
-    _lifecycle = AppLifecycleListener(onResume: _checkTrust);
-  }
-
-  @override
-  void didSettleRoute() => unawaited(
-    whenNothingAnimates().then((_) {
-      if (mounted) {
-        _checkTrust();
-      }
-    }),
-  );
-
-  @override
-  void dispose() {
-    _lifecycle.dispose();
-    super.dispose();
-  }
-
-  void _checkTrust() {
-    unawaited(ref.read(mitmTrustStateProvider.notifier).refresh());
-  }
-
-  String _trustLabel(
-    AppLocalizations appLocalizations,
-    AsyncValue<MitmTrustCheck> trust,
-  ) {
-    if (trust.value case final check?) {
-      return switch (check.trust) {
-        MitmTrust.ready => appLocalizations.mitmTrustReady,
-        MitmTrust.untrusted => appLocalizations.mitmTrustUntrusted,
-        MitmTrust.notInstalled ||
-        MitmTrust.notGenerated => appLocalizations.mitmTrustNotInstalled,
-      };
-    }
-    if (trust.error case final error?) {
-      return compactError(error);
-    }
-    return appLocalizations.mitmTrustChecking;
-  }
-
-  String? _certificateTip(
-    AppLocalizations appLocalizations, {
-    required bool canTrust,
-    required MitmTrustCheck? check,
-  }) {
-    if (!canTrust) {
-      return appLocalizations.mitmCertificateExportTip;
-    }
-    if (isAndroid) {
-      return check?.systemStore == true
-          ? null
-          : appLocalizations.mitmCertificateAndroidReadyTip;
-    }
-    if (isIOS) {
-      return check?.trust == MitmTrust.ready
-          ? null
-          : appLocalizations.mitmIosTrustSteps;
-    }
-    if (check?.trust == MitmTrust.ready) {
-      return null;
-    }
-    final lines = [
-      if (check?.certutilInstall case final command?)
-        appLocalizations.mitmCertutilMissing(command)
-      else if (check?.missingStores case final stores? when stores.isNotEmpty)
-        appLocalizations.mitmMissingStores(stores.toSet().join(', ')),
-      if (system.isLinux) appLocalizations.mitmCertificateLinuxTip,
-    ];
-    return lines.isEmpty ? null : lines.join('\n');
-  }
-
-  Future<void> _showDetails(
-    BuildContext context,
-    WidgetRef ref,
-    MitmCertificate certificate, {
-    required bool removable,
-  }) async {
-    final appLocalizations = context.appLocalizations;
-    final title = certificate.subject;
-    final details = [
-      appLocalizations.validUntil(certificate.notAfter.show),
-      'SHA-256\n${certificate.fingerprint}',
-    ];
-    if (!removable) {
-      await dialogs.showAlert(
-        title: title,
-        message: TextSpan(text: details.join('\n\n')),
-      );
-      return;
-    }
-    final remove = await dialogs.showMessage(
-      title: title,
-      message: TextSpan(
-        text: [
-          ...details,
-          if (isIOS) appLocalizations.mitmRemoveIosProfileTip,
-        ].join('\n\n'),
-      ),
-      cancelText: appLocalizations.close,
-      confirmText: appLocalizations.removeCertificate,
-      destructive: true,
-    );
-    if (remove == true && context.mounted) {
-      await _remove(context, ref);
-    }
-  }
-
-  Future<void> _remove(BuildContext context, WidgetRef ref) async {
-    final appLocalizations = context.appLocalizations;
-    final removed = await globalState.loadingRun<bool>(
-      ref.read(mitmTrustStateProvider.notifier).remove,
-      tag: LoadingTag.mitm,
-      title: appLocalizations.removeCertificate,
-    );
-    if (removed == null || !context.mounted) {
-      return;
-    }
-    if (removed) {
-      dialogs.showBanner(
-        appLocalizations.removeCertificateSuccess,
-        level: BannerLevel.success,
-      );
-      showMitmRestartTip(ref, appLocalizations.mitmRestartTunnelTip);
-    } else {
-      dialogs.showBanner(
-        appLocalizations.mitmSystemStoreRemoveFailed,
-        level: BannerLevel.error,
-      );
-    }
-  }
-
-  Future<bool> _confirmAndroidInstall(
-    BuildContext context,
-    WidgetRef ref,
-  ) async {
-    final appLocalizations = context.appLocalizations;
-    await ref.read(mitmTrustStateProvider.notifier).refresh();
-    final root = ref.read(mitmTrustStateProvider).value?.rootAvailable == true;
-    final res = await dialogs.showMessage(
-      title: appLocalizations.installCertificate,
-      message: TextSpan(
-        text: root
-            ? appLocalizations.mitmInstallSystemCaTip
-            : appLocalizations.mitmInstallUserCaTip,
-      ),
-      confirmText: appLocalizations.installCertificate,
-    );
-    return res == true;
-  }
-
-  Future<void> _install(
-    BuildContext context,
-    WidgetRef ref, {
-    bool confirm = true,
-  }) async {
-    if (isAndroid && confirm && !await _confirmAndroidInstall(context, ref)) {
-      return;
-    }
-    if (!context.mounted) {
-      return;
-    }
-    final appLocalizations = context.appLocalizations;
-    final trust = ref.read(mitmTrustStateProvider.notifier);
-    final outcome = await globalState.loadingRun<MitmInstallOutcome?>(
-      isIOS ? trust.installViaSafari : trust.install,
-      tag: LoadingTag.mitm,
-      title: appLocalizations.installCertificate,
-    );
-    if (!context.mounted) {
-      return;
-    }
-    final check = ref.read(mitmTrustStateProvider).value;
-    switch (outcome) {
-      // Only su installs straight away on Android.
-      case MitmInstallOutcome.installed
-          when isAndroid && check?.systemStore != true:
-        await dialogs.showAlert(
-          message: TextSpan(text: appLocalizations.mitmRootPendingReboot),
-        );
-      case MitmInstallOutcome.untilReboot:
-        await dialogs.showAlert(
-          message: TextSpan(text: appLocalizations.mitmRootUntilReboot),
-        );
-      case MitmInstallOutcome.installed when check?.trust == MitmTrust.ready:
-        dialogs.showBanner(
-          appLocalizations.installCertificateSuccess,
-          level: BannerLevel.success,
-        );
-      case MitmInstallOutcome.saved:
-        final ca = ref.read(mitmCaProvider).value;
-        final open = await dialogs.showMessage(
-          title: appLocalizations.installCertificate,
-          message: TextSpan(
-            text: appLocalizations.mitmCertificateSavedTip(
-              ca == null ? mitmCertificateFileName : mitmSavedFileName(ca),
-            ),
-          ),
-          confirmText: appLocalizations.openSettings,
-        );
-        if (open == true) {
-          await app?.openCertificateSettings();
-        }
-      case MitmInstallOutcome.prompted:
-        if (isIOS) {
-          await dialogs.showAlert(
-            title: appLocalizations.installCertificate,
-            message: TextSpan(text: appLocalizations.mitmIosSafariTrustSteps),
-          );
-        }
-      case MitmInstallOutcome.installed || null:
-        break;
-    }
-  }
-
-  Future<void> _export(
-    BuildContext context,
-    WidgetRef ref,
-    MitmCertificate certificate,
-  ) async {
-    final appLocalizations = context.appLocalizations;
-    if (isIOS) {
-      final confirmed = await dialogs.showMessage(
-        title: appLocalizations.exportCertificate,
-        message: TextSpan(text: appLocalizations.mitmIosTrustSteps),
-      );
-      if (confirmed != true || !context.mounted) {
-        return;
-      }
-      await globalState.loadingRun<MitmInstallOutcome?>(
-        ref.read(mitmTrustStateProvider.notifier).install,
-        tag: LoadingTag.mitm,
-        title: appLocalizations.exportCertificate,
-      );
-      return;
-    }
-    final res = await globalState.safeRun<bool>(() async {
-      final uri = await picker.saveFile(
-        mitmCertificateFileName,
-        utf8.encode(certificate.pem),
-      );
-      return uri != null;
-    }, title: appLocalizations.exportCertificate);
-    if (res == true && context.mounted) {
-      dialogs.showBanner(
-        appLocalizations.exportSuccess,
-        level: BannerLevel.success,
-      );
-    }
-  }
-
-  Future<void> _regenerate(
-    BuildContext context,
-    WidgetRef ref, {
-    required MitmCertificate old,
-    required bool canTrust,
-  }) async {
-    final appLocalizations = context.appLocalizations;
-    final systemStore =
-        ref.read(mitmTrustStateProvider).value?.systemStore == true;
-    final res = await dialogs.showMessage(
-      title: appLocalizations.regenerateCertificate,
-      message: TextSpan(text: appLocalizations.regenerateCertificateTip),
-      destructive: true,
-    );
-    if (res != true || !context.mounted) {
-      return;
-    }
-    final removed = await globalState.loadingRun<bool>(
-      ref.read(mitmTrustStateProvider.notifier).regenerate,
-      tag: LoadingTag.mitm,
-      title: appLocalizations.regenerateCertificate,
-    );
-    if (removed == null || !context.mounted) {
-      return;
-    }
-    if (!removed) {
-      if (isAndroid &&
-          systemStore &&
-          !await ref.read(rootAccessProvider.future)) {
-        await dialogs.showAlert(
-          message: TextSpan(
-            text: appLocalizations.mitmOldSystemCertificateLeftTip(old.subject),
-          ),
-        );
-        return;
-      }
-      if (!context.mounted) {
-        return;
-      }
-      if (isAndroid) {
-        final open = await dialogs.showMessage(
-          message: TextSpan(
-            text: appLocalizations.mitmRemoveOldCertificateTip(old.subject),
-          ),
-          confirmText: appLocalizations.openSettings,
-        );
-        if (open == true) {
-          await app?.openCertificateSettings(userCredentials: true);
-        }
-        return;
-      }
-      await dialogs.showAlert(
-        message: TextSpan(
-          text: appLocalizations.mitmOldCertificateLeftTip(old.subject),
-        ),
-      );
-    }
-    if (canTrust && (!isAndroid || systemStore) && context.mounted) {
-      await _install(context, ref, confirm: false);
-    }
-  }
-
-  Widget _trustGlyph(
-    BuildContext context, {
-    required MitmCertificate? certificate,
-    required AsyncValue<MitmTrustCheck> trust,
-  }) {
-    final colorScheme = context.colorScheme;
-    final color = certificate == null
-        ? colorScheme.onSurfaceVariant
-        : trust.value?.trust == MitmTrust.ready
-        ? colorScheme.success
-        : trust.hasError
-        ? colorScheme.error
-        : colorScheme.onSurfaceVariant;
-    return GlyphIcon(AppGlyphs.certificate, size: 32, color: color);
-  }
-
-  List<Widget> _certificateItems(
-    BuildContext context,
-    WidgetRef ref,
-    AsyncValue<MitmCertificate?> state, {
-    required bool canTrust,
-  }) {
-    final appLocalizations = context.appLocalizations;
-    final certificate = state.value;
-    final trust = ref.watch(mitmTrustStateProvider);
-    final leading = _trustGlyph(
-      context,
-      certificate: certificate,
-      trust: trust,
-    );
-    if (certificate == null) {
-      final error = state.error;
-      return [
-        ListItem(
-          leading: leading,
-          title: Text(appLocalizations.generateCertificate),
-          subtitle: error == null ? null : Text(compactError(error)),
-          onTap: () => _generateCertificate(
-            ref.read(mitmCaProvider.notifier),
-            appLocalizations.generateCertificate,
-          ),
-        ),
-      ];
-    }
-    final installable = switch (trust.value) {
-      MitmTrustCheck(trust: MitmTrust.notInstalled || MitmTrust.untrusted) =>
-        canTrust,
-      MitmTrustCheck(
-        trust: MitmTrust.ready,
-        systemStore: false,
-        rootAvailable: true,
-      ) =>
-        canTrust,
-      _ => false,
-    };
-    return [
-      ContextMenuRegion(
-        menuItems: [
-          PopupMenuItem(
-            glyph: AppGlyphs.export,
-            label: appLocalizations.exportCertificate,
-            onPressed: () => _export(context, ref, certificate),
+  Widget build(BuildContext context) {
+    return Scaffold(
+      title: context.appLocalizations.options,
+      body: SectionsView(
+        children: [
+          generateSection(
+            items: [
+              ConfigToggleItem(
+                title: (l) => l.skipServerCertVerify,
+                selector: patchClashConfigProvider.select(
+                  (state) => state.mitm.skipServerCertVerify,
+                ),
+                onChanged: _mitmWriter(
+                  (state, value) => state.copyWith(skipServerCertVerify: value),
+                ),
+              ),
+              ConfigToggleItem(
+                title: (l) => l.blockQuic,
+                selector: patchClashConfigProvider.select(
+                  (state) => state.mitm.autoQuicBlock,
+                ),
+                onChanged: _mitmWriter(
+                  (state, value) => state.copyWith(autoQuicBlock: value),
+                ),
+              ),
+              ConfigToggleItem(
+                title: (l) => l.http2,
+                selector: patchClashConfigProvider.select(
+                  (state) => state.mitm.h2,
+                ),
+                onChanged: _mitmWriter(
+                  (state, value) => state.copyWith(h2: value),
+                ),
+              ),
+              ConfigToggleItem(
+                title: (l) => l.decryptUntrusted,
+                selector: patchClashConfigProvider.select(
+                  (state) => state.mitm.decryptUntrusted,
+                ),
+                onChanged: _mitmWriter(
+                  (state, value) => state.copyWith(decryptUntrusted: value),
+                ),
+              ),
+            ],
           ),
         ],
-        child: ListItem(
-          leading: leading,
-          title: Text(certificate.subject),
-          subtitle: Text(_trustLabel(appLocalizations, trust)),
-          onTap: () {
-            if (installable) {
-              _install(context, ref);
-            } else if (!canTrust) {
-              _export(context, ref, certificate);
-            } else {
-              _showDetails(
-                context,
-                ref,
-                certificate,
-                removable: switch (trust.value?.trust) {
-                  MitmTrust.ready || MitmTrust.untrusted => true,
-                  _ => false,
-                },
-              );
-            }
-          },
-        ),
       ),
-      ListItem(
-        title: Text(
-          appLocalizations.regenerateCertificate,
-          style: TextStyle(color: context.colorScheme.error),
-        ),
-        onTap: () =>
-            _regenerate(context, ref, old: certificate, canTrust: canTrust),
-      ),
-    ];
+    );
   }
+}
+
+class MitmSection extends StatelessWidget {
+  const MitmSection({super.key});
 
   @override
   Widget build(BuildContext context) {
     final appLocalizations = context.appLocalizations;
-    ref.listen(mitmTrustStateProvider, (prev, next) {
-      final was = prev?.value?.trust;
-      final now = next.value?.trust;
-      if (was == null || was == MitmTrust.ready || now != MitmTrust.ready) {
-        return;
-      }
-      showMitmRestartTip(ref, appLocalizations.mitmRestartTunnelTip);
-    });
-    final certificate = ref.watch(mitmCaProvider);
-    final canTrust =
-        ref.watch(mitmTrustStoreProvider) != null &&
-        !ref.watch(safeModeProvider);
-    final check = certificate.value == null
-        ? null
-        : ref.watch(mitmTrustStateProvider).value;
-    final tunnelRunning = ref.watch(
-      runningVpnOptionsProvider.select((state) => state?.enable == true),
-    );
-    final showRestart =
-        ref.watch(isStartProvider) &&
-        (!isIOS || tunnelRunning) &&
-        ref.watch(
-          patchClashConfigProvider.select((state) => state.mitm.enable),
-        );
-    return Scaffold(
-      title: appLocalizations.options,
-      isLoading: ref.watch(loadingProvider(LoadingTag.mitm)),
-      body: NullStatusSwitcher(
-        isLoading: certificate.isLoading && !certificate.hasValue,
-        child: ListView(
-          padding: context.listInsets.page().copyWith(
-            top: context.contentTopPadding,
-            bottom: 16 + context.bottomInset,
-          ),
-          children: [
-            generateSection(
-              items: [
-                _MitmCaptureItem(isAndroid: isAndroid),
-                if (showRestart) const _MitmRestartItem(),
-              ],
-              footer: showRestart
-                  ? appLocalizations.mitmRestartTunnelTip
-                  : null,
-            ),
-            generateSection(
-              items: _certificateItems(
-                context,
-                ref,
-                certificate,
-                canTrust: canTrust,
-              ),
-              footer: _certificateTip(
-                appLocalizations,
-                canTrust: canTrust,
-                check: check,
-              ),
-            ),
-            generateSection(
-              items: [
-                ConfigToggleItem(
-                  title: (l) => l.skipServerCertVerify,
-                  selector: patchClashConfigProvider.select(
-                    (state) => state.mitm.skipServerCertVerify,
-                  ),
-                  onChanged: _mitmWriter(
-                    (state, value) =>
-                        state.copyWith(skipServerCertVerify: value),
-                  ),
-                ),
-                ConfigToggleItem(
-                  title: (l) => l.blockQuic,
-                  selector: patchClashConfigProvider.select(
-                    (state) => state.mitm.autoQuicBlock,
-                  ),
-                  onChanged: _mitmWriter(
-                    (state, value) => state.copyWith(autoQuicBlock: value),
-                  ),
-                ),
-                ConfigToggleItem(
-                  title: (l) => l.http2,
-                  selector: patchClashConfigProvider.select(
-                    (state) => state.mitm.h2,
-                  ),
-                  onChanged: _mitmWriter(
-                    (state, value) => state.copyWith(h2: value),
-                  ),
-                ),
-                ConfigToggleItem(
-                  title: (l) => l.decryptUntrusted,
-                  selector: patchClashConfigProvider.select(
-                    (state) => state.mitm.decryptUntrusted,
-                  ),
-                  onChanged: _mitmWriter(
-                    (state, value) => state.copyWith(decryptUntrusted: value),
-                  ),
-                ),
-              ],
-            ),
-          ],
+    final isAndroid = system.isAndroid;
+    return generateSection(
+      title: appLocalizations.mitm,
+      footer: isAndroid ? appLocalizations.mitmAndroidRootDesc : null,
+      items: [
+        const MitmEnableItem(),
+        MitmCertificateItem(isAndroid: isAndroid),
+        const MitmModulesItem(),
+        const MitmHostnameItem(),
+        ListItem.open(
+          title: Text(appLocalizations.options),
+          leading: const GlyphIcon(AppGlyphs.sliders),
+          widget: const MitmOptionsView(),
         ),
-      ),
+      ],
     );
   }
 }
@@ -591,10 +119,21 @@ class MitmEnableItem extends ConsumerWidget {
     final config = ref.read(patchClashConfigProvider.notifier);
     if (value) {
       final appLocalizations = context.appLocalizations;
+      if (system.isIOS &&
+          ref.read(coreStatusProvider) != CoreStatus.connected &&
+          !mitmUsesAppCoreValues(
+            tunnelConnected: false,
+            appCoreRunning: ref.read(appCoreRunningProvider),
+            suspended: ref.read(suspendProvider),
+          ) &&
+          ref.read(mitmCaProvider).value == null) {
+        dialogs.showBanner(
+          appLocalizations.tunnelOffMitmCertificateTip,
+          level: BannerLevel.error,
+        );
+        return;
+      }
       final ca = ref.read(mitmCaProvider.notifier);
-      final hasCertificate = ref
-          .read(mitmCaProvider.future)
-          .then((ca) => ca != null, onError: (_) => false);
       final res = await dialogs.showMessage(
         title: appLocalizations.httpsDecryption,
         message: TextSpan(text: appLocalizations.mitmEnableTip),
@@ -602,18 +141,16 @@ class MitmEnableItem extends ConsumerWidget {
       if (res != true) {
         return;
       }
-      if (!await hasCertificate &&
-          !await _generateCertificate(
-            ca,
-            appLocalizations.generateCertificate,
-          )) {
+      if (!await ensureMitmCertificate(
+        ca,
+        appLocalizations.generateCertificate,
+      )) {
         return;
       }
     }
     config.update(
       (state) => state.copyWith(mitm: state.mitm.copyWith(enable: value)),
     );
-    showMitmRestartTip(ref, currentAppLocalizations.vpnConfigChangeDetected);
   }
 
   @override
@@ -629,130 +166,6 @@ class MitmEnableItem extends ConsumerWidget {
     );
   }
 }
-
-class _MitmCaptureItem extends ConsumerWidget {
-  const _MitmCaptureItem({required this.isAndroid});
-
-  final bool isAndroid;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final appLocalizations = context.appLocalizations;
-    final capture = ref.watch(
-      patchClashConfigProvider.select(
-        (state) => state.mitm.enable && state.mitm.capture,
-      ),
-    );
-    return ListItem.open(
-      title: Text(appLocalizations.httpCapture),
-      subtitle: Text(
-        capture ? appLocalizations.enabled : appLocalizations.disabled,
-      ),
-      widget: MitmCaptureView(isAndroid: isAndroid),
-    );
-  }
-}
-
-class _MitmRestartItem extends ConsumerWidget {
-  const _MitmRestartItem();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final loading = ref.watch(loadingProvider(LoadingTag.mitm));
-    return ListItem(
-      title: Text(context.appLocalizations.mitmRestartTunnel),
-      onTap: loading
-          ? null
-          : () => unawaited(
-              globalState.loadingRun(
-                ref.read(setupActionProvider.notifier).restartVpn,
-                tag: LoadingTag.mitm,
-                title: context.appLocalizations.mitmRestartTunnel,
-              ),
-            ),
-    );
-  }
-}
-
-class MitmCaptureView extends ConsumerWidget {
-  const MitmCaptureView({super.key, required this.isAndroid});
-
-  final bool isAndroid;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final appLocalizations = context.appLocalizations;
-    final (enable, capture, limit) = ref.watch(
-      patchClashConfigProvider.select(
-        (state) => (
-          state.mitm.enable,
-          state.mitm.capture,
-          state.mitm.captureLimit(isAndroid: isAndroid),
-        ),
-      ),
-    );
-    final noHost = ref.watch(
-      patchClashConfigProvider.select(
-        (state) =>
-            state.mitm.enable &&
-            state.mitm.capture &&
-            state.mitm.hostname.every((line) => line.startsWith('-')),
-      ),
-    );
-    final hasModule = ref.watch(
-      mitmModulesProvider.select(
-        (state) => state.value?.any((module) => module.enabled) == true,
-      ),
-    );
-    final options = mitmCaptureOptions(isAndroid: isAndroid);
-    return Scaffold(
-      title: appLocalizations.httpCapture,
-      body: ListView(
-        padding: const EdgeInsets.symmetric(horizontal: 16).copyWith(
-          top: context.sectionsTopPadding,
-          bottom: 16 + context.bottomInset,
-        ),
-        children: [
-          generateSection(
-            items: [
-              ListItem.toggle(
-                title: Text(appLocalizations.httpCapture),
-                value: capture,
-                onChanged: enable
-                    ? (value) => _updateMitm(
-                        ref,
-                        (state) => state.copyWith(capture: value),
-                      )
-                    : null,
-              ),
-            ],
-            footer: noHost && !hasModule
-                ? appLocalizations.httpCaptureNoHosts
-                : appLocalizations.httpCaptureDesc,
-          ),
-          generateSection(
-            items: [
-              ListItem<int>.options(
-                title: Text(appLocalizations.httpCaptureLimit),
-                options: options.contains(limit)
-                    ? options
-                    : ([...options, limit]..sort()),
-                value: limit,
-                textBuilder: (value) => '$value',
-                onChanged: (value) => _updateMitm(
-                  ref,
-                  (state) => state.copyWith(captureEntries: value),
-                ),
-              ),
-            ],
-            footer: appLocalizations.httpCaptureLimitDesc,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 
 class MitmHostnameItem extends ConsumerWidget {
   const MitmHostnameItem({super.key});
@@ -785,6 +198,73 @@ class _MitmHostnameView extends ConsumerWidget {
 
   void _save(WidgetRef ref, List<String> lines) {
     _updateMitm(ref, (state) => state.copyWith(hostname: lines));
+  }
+
+  /// Each enabled module's hosts, read whether or not MITM is on; null while
+  /// one of them is still being read.
+  List<Widget>? _moduleSections(
+    WidgetRef ref,
+    AppLocalizations appLocalizations,
+    SearchQuery query,
+  ) {
+    final modules = [
+      for (final module
+          in ref.watch(mitmModulesProvider).value ?? const <MitmModule>[])
+        if (module.enabled)
+          (module, ref.watch(mitmModuleContentProvider(module.id))),
+    ];
+    if (modules.any((module) => module.$2.isLoading && !module.$2.hasValue)) {
+      return null;
+    }
+    final sections = <Widget>[];
+    for (final (module, content) in modules) {
+      final section = _moduleSection(module, content, appLocalizations, query);
+      if (section != null) {
+        sections.add(section);
+      }
+    }
+    return sections;
+  }
+
+  Widget? _moduleSection(
+    MitmModule module,
+    AsyncValue<MitmModuleDetails?> content,
+    AppLocalizations appLocalizations,
+    SearchQuery query,
+  ) {
+    if (!content.hasValue) {
+      return switch (content.error) {
+        final error? when query.isEmpty => generateSliverSection(
+          title: module.name,
+          items: [error],
+          itemBuilder: MitmUnreadHostsItem.new,
+        ),
+        _ => null,
+      };
+    }
+    final details = content.value;
+    final rows = details?.hostRows ?? const <MitmHostRow>[];
+    final List<MitmHostRow> matches;
+    if (query.isEmpty || details == null) {
+      matches = rows;
+    } else {
+      final texts = details.hostSearchTexts(appLocalizations.mitmExcluded);
+      matches = [
+        for (var i = 0; i < rows.length; i++)
+          if (query.matchesText(texts[i])) rows[i],
+      ];
+    }
+    return matches.isEmpty
+        ? null
+        : generateSliverSection(
+            title: module.name,
+            items: matches,
+            addAutomaticKeepAlives: false,
+            itemBuilder: (row) => MemoBuilder(
+              inputs: [row, module.name],
+              builder: (_) => MitmHostRowItem(row, title: module.name),
+            ),
+          );
   }
 
   Future<void> _handleAddOrUpdate(
@@ -834,7 +314,7 @@ class _MitmHostnameView extends ConsumerWidget {
           (context, ref, line, index, isEditing, isSelected, onToggleSelected) {
             final issue = issues[line];
             return SelectedDecorationListItem(
-              title: Text(line),
+              title: Text(line, style: const TextStyle().toJetBrainsMono),
               subtitle: issue == null ? null : Text(issue, style: errorStyle),
               invalid: issue != null,
               isEditing: isEditing,
@@ -852,6 +332,9 @@ class _MitmHostnameView extends ConsumerWidget {
           if (!lines.contains(line)) line,
       ]),
       searchFieldsOf: (line) => [line],
+      itemsTitle: context.appLocalizations.custom,
+      sectionsOf: (ref, query) =>
+          _moduleSections(ref, context.appLocalizations, query),
       emptyLabel: context.appLocalizations.nullTip(title),
     );
   }

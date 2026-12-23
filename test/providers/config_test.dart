@@ -55,7 +55,7 @@ void main() {
     test('default value has enable true', () {
       final value = container.read(vpnSettingProvider);
       expect(value.enable, true);
-      expect(value.systemProxy, false);
+      expect(value.systemProxy, true);
     });
 
     test('can update state', () {
@@ -168,8 +168,6 @@ void main() {
     test('default values', () {
       final value = container.read(proxiesStyleSettingProvider);
       expect(value.type, ProxiesType.icons);
-      expect(value.cardType, ProxyCardType.compact);
-      expect(value.iconStyle, ProxiesIconStyle.plain);
     });
 
     test('can update state', () {
@@ -181,16 +179,6 @@ void main() {
       expect(
         container.read(proxiesStyleSettingProvider).sortType,
         ProxiesSortType.delay,
-      );
-    });
-
-    test('can switch the style type to icons', () {
-      container
-          .read(proxiesStyleSettingProvider.notifier)
-          .update((state) => state.copyWith(type: ProxiesType.icons));
-      expect(
-        container.read(proxiesStyleSettingProvider).type,
-        ProxiesType.icons,
       );
     });
   });
@@ -206,7 +194,6 @@ void main() {
       expect(config.hotKeyActions, isEmpty);
       expect(config.patchClashConfig, const PatchClashConfig());
       expect(config.excludeSSIDs, isEmpty);
-      expect(config.directSSIDs, isEmpty);
     });
 
     test('reflects updated sub-provider values', () {
@@ -217,15 +204,11 @@ void main() {
       container
           .read(excludeSSIDsProvider.notifier)
           .update((_) => ['Office Wi-Fi']);
-      container
-          .read(directSSIDsProvider.notifier)
-          .update((_) => ['Office Wi-Fi']);
 
       final config = container.read(configProvider);
       expect(config.currentProfileId, 99);
       expect(config.patchClashConfig.mixedPort, 7890);
       expect(config.excludeSSIDs, ['Office Wi-Fi']);
-      expect(config.directSSIDs, ['Office Wi-Fi']);
     });
   });
 
@@ -277,7 +260,6 @@ void main() {
         config.patchClashConfig,
       );
       expect(overrideContainer.read(excludeSSIDsProvider), config.excludeSSIDs);
-      expect(overrideContainer.read(directSSIDsProvider), config.directSSIDs);
       expect(
         overrideContainer.read(appSettingProvider).onlyStatisticsProxy,
         false,

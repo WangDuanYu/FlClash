@@ -42,7 +42,7 @@ final class LocationPermissionsProvider
 }
 
 String _$locationPermissionsHash() =>
-    r'e212d0614a941e6f64ee59b1f7e5a0d01764f292';
+    r'0ab0c580a7050ebbe4c3b6fb309ce1f7228debb0';
 
 abstract class _$LocationPermissions extends $Notifier<WifiSsidPermission> {
   WifiSsidPermission build();
@@ -101,80 +101,6 @@ abstract class _$BatteryOptimizationIgnored extends $StreamNotifier<bool> {
             as $ClassProviderElement<
               AnyNotifier<AsyncValue<bool>, bool>,
               AsyncValue<bool>,
-              Object?,
-              Object?
-            >;
-    return element.handleCreate(ref, build);
-  }
-}
-
-/// The SSID direct override the extension is enforcing, if any.
-
-@ProviderFor(SsidDirectOverride)
-final ssidDirectOverrideProvider = SsidDirectOverrideProvider._();
-
-/// The SSID direct override the extension is enforcing, if any.
-final class SsidDirectOverrideProvider
-    extends
-        $NotifierProvider<
-          SsidDirectOverride,
-          ({bool active, Mode? restoreMode})
-        > {
-  /// The SSID direct override the extension is enforcing, if any.
-  SsidDirectOverrideProvider._()
-    : super(
-        from: null,
-        argument: null,
-        retry: null,
-        name: r'ssidDirectOverrideProvider',
-        isAutoDispose: false,
-        dependencies: null,
-        $allTransitiveDependencies: null,
-      );
-
-  @override
-  String debugGetCreateSourceHash() => _$ssidDirectOverrideHash();
-
-  @$internal
-  @override
-  SsidDirectOverride create() => SsidDirectOverride();
-
-  /// {@macro riverpod.override_with_value}
-  Override overrideWithValue(({bool active, Mode? restoreMode}) value) {
-    return $ProviderOverride(
-      origin: this,
-      providerOverride: $SyncValueProvider<({bool active, Mode? restoreMode})>(
-        value,
-      ),
-    );
-  }
-}
-
-String _$ssidDirectOverrideHash() =>
-    r'ecff0e012fb9dbe8ff632c3e5995434679cf703a';
-
-/// The SSID direct override the extension is enforcing, if any.
-
-abstract class _$SsidDirectOverride
-    extends $Notifier<({bool active, Mode? restoreMode})> {
-  ({bool active, Mode? restoreMode}) build();
-  @$mustCallSuper
-  @override
-  WhenComplete runBuild() {
-    final ref =
-        this.ref
-            as $Ref<
-              ({bool active, Mode? restoreMode}),
-              ({bool active, Mode? restoreMode})
-            >;
-    final element =
-        ref.element
-            as $ClassProviderElement<
-              AnyNotifier<
-                ({bool active, Mode? restoreMode}),
-                ({bool active, Mode? restoreMode})
-              >,
-              ({bool active, Mode? restoreMode}),
               Object?,
               Object?
             >;

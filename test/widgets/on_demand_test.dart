@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:fl_clash/common/constant.dart';
+import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/l10n/l10n.dart';
+import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/wifi_ssid.dart';
 import 'package:fl_clash/providers/app.dart';
 import 'package:fl_clash/providers/config.dart';
@@ -68,6 +70,8 @@ void main() {
     bool isAndroid = false,
     bool isMacOS = false,
     bool isWindows = false,
+    bool isIOS = false,
+    VpnProps vpnProps = const VpnProps(),
     bool isStart = false,
     Locale? locale,
     Size size = const Size(1400, 1000),
@@ -87,6 +91,7 @@ void main() {
           () => _TestBatteryOptimizationIgnored(batteryIgnored),
         ),
         isStartProvider.overrideWithValue(isStart),
+        vpnSettingProvider.overrideWithBuild((_, _) => vpnProps),
       ],
     );
     addTearDown(container.dispose);
@@ -101,6 +106,7 @@ void main() {
             isAndroid: isAndroid,
             isMacOS: isMacOS,
             isWindows: isWindows,
+            isIOS: isIOS,
           ),
         ),
       ),
@@ -362,7 +368,7 @@ void main() {
     );
 
     expect(button.center.dy, closeTo(row.center.dy, 1));
-    expect(button.right, closeTo(row.right - 16, 1));
+    expect(button.right, closeTo(row.right - ListInsets.wide.trailing, 1));
     expect(tester.getTopLeft(desc).dy, greaterThanOrEqualTo(row.bottom));
   });
 
@@ -376,70 +382,41 @@ void main() {
     expect(find.bySemanticsLabel('Tap to authorize'), findsNothing);
   });
 
-  testWidgets('swiping a card past half its width sets the SSID direct', (
+  testWidgets('iOS shows the interface and domain rule sections', (
     tester,
   ) async {
-    await pumpView(tester, ssids: ['Home']);
+    await pumpView(
+      tester,
+      isIOS: true,
+      size: const Size(1400, 2400),
+      vpnProps: const VpnProps(
+        iosOnDemandWifiAction: OnDemandInterfaceAction.disconnect,
+        iosOnDemandDomainRules: [
+          OnDemandDomainRule(
+            domain: 'example.com',
+            action: OnDemandDomainAction.neverConnect,
+          ),
+        ],
+      ),
+    );
 
-    await tester.drag(find.text('Home'), const Offset(-800, 0));
-    await tester.pumpAndSettle();
-
-    expect(container.read(directSSIDsProvider), ['Home']);
+    expect(find.text('Location permission'), findsOneWidget);
+    expect(find.bySemanticsLabel('Tap to authorize'), findsOneWidget);
+    expect(find.text('Interface rules'), findsOneWidget);
+    expect(find.text('On Wi-Fi'), findsOneWidget);
+    expect(find.text('On cellular'), findsOneWidget);
+    expect(find.text('Domain rules'), findsOneWidget);
+    expect(find.text('example.com'), findsOneWidget);
+    expect(find.text('Never connect'), findsOneWidget);
   });
 
-  testWidgets('a newly added SSID defaults to direct', (tester) async {
-    await pumpView(tester);
-
-    await tester.tap(find.byTooltip('Add'));
-    await tester.pumpAndSettle();
-    expect(find.text('Add SSID'), findsOneWidget);
-
-    await tester.enterText(find.byType(EditableText), 'Home');
-    await tester.tap(find.text('Submit'));
-    await tester.pumpAndSettle();
-
-    expect(container.read(excludeSSIDsProvider), ['Home']);
-    expect(container.read(directSSIDsProvider), ['Home']);
-    expect(find.text('Direct'), findsOneWidget);
-  });
-
-  testWidgets('a short swipe leaves the action open until a tap elsewhere', (
+  testWidgets('other platforms show no interface or domain rules', (
     tester,
   ) async {
-    await pumpView(tester, ssids: ['Home']);
+    await pumpView(tester, isAndroid: true);
 
-    await tester.drag(find.text('Home'), const Offset(-100, 0));
-    await tester.pumpAndSettle();
-    expect(find.text('Direct'), findsOneWidget);
-
-    await tester.tapAt(const Offset(700, 900));
-    await tester.pumpAndSettle();
-    expect(find.text('Direct'), findsNothing);
-  });
-
-  testWidgets('swiping a second card closes the first one', (tester) async {
-    await pumpView(tester, ssids: ['Home', 'Office']);
-
-    await tester.drag(find.text('Home'), const Offset(-100, 0));
-    await tester.pumpAndSettle();
-    expect(find.text('Direct'), findsOneWidget);
-
-    await tester.drag(find.text('Office'), const Offset(-100, 0));
-    await tester.pumpAndSettle();
-    expect(find.text('Direct'), findsOneWidget);
-  });
-
-  testWidgets('the SSID name and its status are centered on the card', (
-    tester,
-  ) async {
-    await pumpView(tester, ssids: ['Home']);
-
-    final card = tester.getRect(find.byType(DecorationListItem).first);
-    final name = tester.getRect(find.text('Home'));
-    final status = tester.getRect(find.text('Disconnect'));
-
-    expect(name.center.dx, closeTo(card.center.dx, 1));
-    expect(status.center.dx, closeTo(card.center.dx, 1));
+    expect(find.text('Interface rules'), findsNothing);
+    expect(find.text('Domain rules'), findsNothing);
   });
 }
 

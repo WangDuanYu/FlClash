@@ -1,22 +1,23 @@
 import 'dart:async';
+import 'package:fl_clash/core/core.dart';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/common/mitm_body.dart';
-import 'package:fl_clash/common/mitm_module.dart';
 import 'package:fl_clash/common/mitm_protobuf.dart';
+import 'package:fl_clash/common/mitm_module_file.dart';
+import 'package:fl_clash/common/mitm_network.dart';
 import 'package:fl_clash/common/mitm_trust.dart';
-import 'package:fl_clash/core/external_controller.dart';
-import 'package:fl_clash/core/interface.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
-import 'package:flutter/foundation.dart' show compute, visibleForTesting;
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' show join;
 import 'package:riverpod_annotation/riverpod_annotation.dart';
-import 'package:rust_api/rust_api.dart' show transcodeCharset;
+import 'package:native/native.dart' show transcodeCharset;
 
 import 'app.dart';
 import 'config.dart';
@@ -28,79 +29,88 @@ part 'generated/mitm.g.dart';
 
 const _exchangesRefreshInterval = Duration(seconds: 2);
 
-/// Lowercases a connection host and strips a port, matching the core's
-/// decrypted-hosts normalization.
-String normalizeMitmHost(String host) {
-  final trimmed = host.trim().toLowerCase();
-  final port = trimmed.lastIndexOf(':');
-  if (port < 0) {
-    return trimmed;
-  }
-  return trimmed.substring(0, port);
-}
+/// Management only; capture still needs the tunnel Core.
+bool mitmUsesAppCoreValues({
+  required bool tunnelConnected,
+  required bool appCoreRunning,
+  required bool suspended,
+}) =>
+    system.isIOS && !tunnelConnected && appCoreRunning && !suspended;
 
-/// A MITM read goes to the extension core over 9090 first. On iOS there
-/// is no XPC fallback: a dead controller answers [empty] instead.
-/// With the tunnel down there is no core holding captures, so the fallback
-/// answers empty there.
-Future<T> _readRoutedMitm<T>({
-  required Future<T?> Function() fetchVia9090,
-  required Future<T> Function() readCore,
-  required T empty,
-}) async {
-  final via9090 = await fetchVia9090();
-  if (via9090 != null) {
-    return via9090;
-  }
-  if (system.isIOS) {
-    return empty;
-  }
-  return readCore();
-}
-
-/// Raw body reads for exporters: the decoded body provider drops the raw bytes.
-Future<MitmBody?> readRoutedMitmBody({
-  required ExternalControllerClient client,
-  required CoreHandlerInterface coreHandler,
-  required int id,
-  required bool response,
-}) => _readRoutedMitm(
-  fetchVia9090: () => client.fetchMitmBody(id, response: response),
-  readCore: () => coreHandler.getMitmBody(id, response: response),
-  empty: null,
+bool mitmUsesAppCore(Ref ref) => mitmUsesAppCoreValues(
+  tunnelConnected: ref.read(coreStatusProvider) == CoreStatus.connected,
+  appCoreRunning: ref.read(appCoreRunningProvider),
+  suspended: ref.read(suspendProvider),
 );
 
-@riverpod
-Future<Set<String>> mitmDecryptedHosts(Ref ref) async {
-  // No core, no decrypted hosts: never call into the core while it is down.
-  if (ref.read(coreStatusProvider) != CoreStatus.connected) {
-    return const {};
-  }
-  final hosts = await _readRoutedMitm(
-    fetchVia9090: () =>
-        externalControllerUp(
-          tunnelUp: ref.read(runningVpnOptionsProvider)?.enable == true,
-        )
-        ? ref.read(externalControllerClientProvider).fetchMitmDecryptedHosts()
-        : Future.value(null),
-    readCore: () => ref.read(coreHandlerProvider).getMitmDecryptedHosts(),
-    empty: const MitmDecryptedHosts(),
+bool _watchMitmManagement(Ref ref) {
+  final tunnelConnected = ref.watch(
+    coreStatusProvider.select((status) => status == CoreStatus.connected),
   );
-  return {for (final host in hosts.hosts) normalizeMitmHost(host)};
+  final appCoreRunning = ref.watch(appCoreRunningProvider);
+  final suspended = ref.watch(suspendProvider);
+  return tunnelConnected ||
+      mitmUsesAppCoreValues(
+        tunnelConnected: tunnelConnected,
+        appCoreRunning: appCoreRunning,
+        suspended: suspended,
+      );
 }
 
-@Riverpod(keepAlive: true)
+Future<CoreApi> mitmManagementApi(Ref ref) async {
+  final core = ref.read(coreHandlerProvider);
+  return mitmUsesAppCore(ref) ? await core.appCoreApi : core.api;
+}
+
+@Riverpod(keepAlive: true, retry: _noRetry)
 class MitmCa extends _$MitmCa {
+  Future<CoreApi> get _api => mitmManagementApi(ref);
+
   @override
-  Future<MitmCertificate?> build() {
-    ref.watch(coreStatusProvider);
-    return ref.read(coreHandlerProvider).getMitmCertificate();
+  Future<MitmCertificate?> build() async {
+    _watchMitmManagement(ref);
+    return (await _api).getMitmCertificate();
   }
 
-  Future<void> generate() async {
-    final certificate = await ref
-        .read(coreHandlerProvider)
-        .generateMitmCertificate();
+  /// A failed read waits for the next caller to read again.
+  Future<MitmCertificate?> current() {
+    if (state.hasError && !state.isLoading) {
+      ref.invalidateSelf();
+    }
+    return future;
+  }
+
+  Future<MitmCertificate> ensure() async {
+    await current();
+    if (state.isLoading) {
+      return ensure();
+    }
+    if (state.value case final certificate?) {
+      return certificate;
+    }
+    state = const AsyncLoading();
+    try {
+      final certificate = await (await _api).createMitmCertificate();
+      if (mitmUsesAppCore(ref)) {
+        await ref.read(coreHandlerProvider).syncAppCoreMitmHome();
+      }
+      if (ref.mounted) {
+        state = AsyncData(certificate);
+      }
+      return certificate;
+    } catch (error, stackTrace) {
+      if (ref.mounted) {
+        state = AsyncError(error, stackTrace);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> regenerate() async {
+    final certificate = await (await _api).createMitmCertificate();
+    if (mitmUsesAppCore(ref)) {
+      await ref.read(coreHandlerProvider).syncAppCoreMitmHome();
+    }
     if (!ref.mounted) {
       return;
     }
@@ -128,10 +138,10 @@ class MitmTrustState extends _$MitmTrustState {
     } else if (store == null) {
       check = const MitmTrustCheck(MitmTrust.notInstalled);
     } else {
-      final core = ref.read(coreHandlerProvider);
       check = await store.check(
         ca,
-        () => core.issueMitmCertificate(mitmCheckHost),
+        () async =>
+            (await mitmManagementApi(ref)).issueMitmCertificate(mitmCheckHost),
       );
     }
     if (ref.mounted) {
@@ -167,7 +177,7 @@ class MitmTrustState extends _$MitmTrustState {
 
   Future<void> _refresh() async {
     final next = await AsyncValue.guard(
-      () async => _check(await ref.read(mitmCaProvider.future)),
+      () async => _check(await ref.read(mitmCaProvider.notifier).current()),
     );
     if (ref.mounted) {
       state = next;
@@ -177,38 +187,52 @@ class MitmTrustState extends _$MitmTrustState {
   Future<MitmInstallOutcome?> install() async {
     final ca = await ref.read(mitmCaProvider.future);
     final store = ref.read(mitmTrustStoreProvider);
-    if (ca == null || store == null || ref.read(safeModeProvider)) {
+    if (ca == null || store == null || ref.read(isDeveloperBuildProvider)) {
       return null;
     }
-    final MitmInstallOutcome outcome;
+    MitmInstallOutcome? outcome;
     try {
       outcome = await store.install(ca);
+      return outcome;
+    } finally {
+      if (store is AndroidMitmTrustStore && ref.mounted) {
+        ref.invalidate(rootAccessProvider);
+      }
+      if (ref.mounted &&
+          (outcome == null ||
+              outcome == MitmInstallOutcome.installed ||
+              outcome == MitmInstallOutcome.untilReboot)) {
+        await refresh();
+      }
+    }
+  }
+
+  Future<MitmRemoveOutcome?> remove() async {
+    final ca = await ref.read(mitmCaProvider.future);
+    final store = ref.read(mitmTrustStoreProvider);
+    if (ca == null || store == null || ref.read(isDeveloperBuildProvider)) {
+      return null;
+    }
+    MitmRemoveOutcome outcome;
+    try {
+      outcome = await store.remove(ca);
+    } on ProcessException catch (error) {
+      commonPrint.log(
+        'Removing the MITM certificate failed: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+      outcome = MitmRemoveOutcome.failed;
     } finally {
       if (store is AndroidMitmTrustStore && ref.mounted) {
         ref.invalidate(rootAccessProvider);
       }
     }
-    if (outcome == MitmInstallOutcome.installed ||
-        outcome == MitmInstallOutcome.untilReboot) {
-      await refresh();
-    }
+    await refresh();
     return outcome;
   }
 
-  /// Opens the CA in Safari as a downloaded profile. iOS only.
-  Future<MitmInstallOutcome?> installViaSafari() async {
-    final ca = await ref.read(mitmCaProvider.future);
-    final store = ref.read(mitmTrustStoreProvider);
-    if (ca == null ||
-        store is! IOSMitmTrustStore ||
-        ref.read(safeModeProvider)) {
-      return null;
-    }
-    return store.installViaSafari(ca);
-  }
-
   /// False when the old CA is left in the trust store for the user to remove,
-  /// as safe mode always leaves it.
+  /// as a Developer build always leaves it.
   Future<bool> regenerate() async {
     final old = await ref.read(mitmCaProvider.future);
     final store = ref.read(mitmTrustStoreProvider);
@@ -218,7 +242,9 @@ class MitmTrustState extends _$MitmTrustState {
         store != null &&
         (trust == MitmTrust.ready || trust == MitmTrust.untrusted)) {
       try {
-        removed = !ref.read(safeModeProvider) && await store.remove(old);
+        removed =
+            !ref.read(isDeveloperBuildProvider) &&
+            await store.remove(old) == MitmRemoveOutcome.removed;
       } catch (error) {
         commonPrint.log(
           'Removing the old MITM certificate failed: ${compactError(error)}',
@@ -230,65 +256,22 @@ class MitmTrustState extends _$MitmTrustState {
         ref.invalidate(rootAccessProvider);
       }
     }
-    await ref.read(mitmCaProvider.notifier).generate();
-    return removed;
-  }
-
-  /// Deletes the CA files from the app-private and App Group shared MITM
-  /// folders, so the Core regenerates a fresh CA on its next start. Both
-  /// copies go, or the startup sync copies the survivor back. The running
-  /// cores still hold the old CA in memory until they restart. Returns
-  /// false when a deletion fails.
-  Future<bool> remove() async {
-    final dirs = <Directory>[
-      Directory(join(await appPath.homeDirPath, mitmDirectoryName)),
-    ];
-    final shared = await appPath.sharedIOSFlClashDirPath;
-    if (shared != null) {
-      dirs.add(Directory(join(shared, mitmDirectoryName)));
-    }
-    var removed = true;
-    for (final dir in dirs) {
-      for (final name in [
-        mitmCaCertFileName,
-        mitmCaKeyFileName,
-        '$mitmCaCertFileName.bak',
-        '$mitmCaKeyFileName.bak',
-      ]) {
-        try {
-          final file = File(join(dir.path, name));
-          if (await file.exists()) {
-            await file.delete();
-          }
-        } catch (error) {
-          commonPrint.log(
-            'Removing the MITM CA file failed: ${compactError(error)}',
-            logLevel: LogLevel.warning,
-          );
-          removed = false;
-        }
-      }
-    }
+    await ref.read(mitmCaProvider.notifier).regenerate();
     return removed;
   }
 }
 
 /// Fetched again while shown, until the connection has closed and none of its
-/// requests is pending. Keyed by host: the capture store never sees the
-/// tracker's ids.
+/// requests is pending.
 @riverpod
-Future<MitmExchangeList> mitmExchanges(Ref ref, String host) async {
-  final running = ref.watch(isStartProvider);
-  final list = await _readRoutedMitm(
-    fetchVia9090: () => ref
-        .read(externalControllerClientProvider)
-        .fetchMitmExchangesByHost(host),
-    readCore: () => ref.read(coreHandlerProvider).getMitmExchangesByHost(host),
-    empty: const MitmExchangeList(),
+Future<MitmExchangeList> mitmExchanges(Ref ref, int connectionId) async {
+  _watchMitmManagement(ref);
+  final list = await (await mitmManagementApi(ref)).getMitmExchanges(
+    connectionId,
   );
   final settled =
       list.closed && !list.exchanges.any((exchange) => exchange.pending);
-  if (!settled && ref.mounted && (running || !system.isIOS)) {
+  if (!settled && ref.mounted) {
     final timer = Timer(_exchangesRefreshInterval, ref.invalidateSelf);
     ref.onDispose(timer.cancel);
   }
@@ -297,14 +280,9 @@ Future<MitmExchangeList> mitmExchanges(Ref ref, String host) async {
 
 @riverpod
 Future<MitmExchange?> mitmExchange(Ref ref, int id) async {
-  final running = !system.isIOS || ref.read(isStartProvider);
-  final exchange = await _readRoutedMitm(
-    fetchVia9090: () =>
-        ref.read(externalControllerClientProvider).fetchMitmExchange(id),
-    readCore: () => ref.read(coreHandlerProvider).getMitmExchange(id),
-    empty: null,
-  );
-  if (exchange != null && exchange.pending && running && ref.mounted) {
+  _watchMitmManagement(ref);
+  final exchange = await (await mitmManagementApi(ref)).getMitmExchange(id);
+  if (exchange != null && exchange.pending && ref.mounted) {
     final timer = Timer(_exchangesRefreshInterval, ref.invalidateSelf);
     ref.onDispose(timer.cancel);
   }
@@ -318,12 +296,10 @@ Future<MitmBodyContent?> mitmBody(
   required bool response,
   required String contentType,
 }) async {
-  final MitmBody? body = await readRoutedMitmBody(
-    client: ref.read(externalControllerClientProvider),
-    coreHandler: ref.read(coreHandlerProvider),
-    id: id,
-    response: response,
-  );
+  _watchMitmManagement(ref);
+  final body = await (await mitmManagementApi(
+    ref,
+  )).getMitmBody(id, response: response);
   if (body == null) {
     return null;
   }
@@ -339,7 +315,7 @@ Future<MitmBodyContent?> mitmBody(
   }
   final Uint8List? utf8Bytes;
   try {
-    utf8Bytes = await mitmCharsetTranscoder(
+    utf8Bytes = await transcodeCharset(
       bytes: content.bytes,
       label: content.charset,
       lossy: content.truncated,
@@ -354,16 +330,6 @@ Future<MitmBodyContent?> mitmBody(
   return compute(readMitmCharsetText, (content, utf8Bytes, contentType));
 }
 
-typedef MitmCharsetTranscoder =
-    Future<Uint8List?> Function({
-      required List<int> bytes,
-      required String label,
-      required bool lossy,
-    });
-
-@visibleForTesting
-MitmCharsetTranscoder mitmCharsetTranscoder = transcodeCharset;
-
 /// Whether the user was told, this run, what a copied or exported request
 /// can carry.
 @Riverpod(keepAlive: true)
@@ -374,64 +340,411 @@ class MitmExportWarned extends _$MitmExportWarned {
   void accept() => state = true;
 }
 
+@riverpod
+List<MitmModule> mitmModulesToAgree(Ref ref) => [
+  for (final module
+      in ref.watch(mitmModulesProvider).value ?? const <MitmModule>[])
+    if (module.awaitsConsent) module,
+];
+
 /// Why the Core skips each of the user's hostnames, by the line.
 @riverpod
 Future<Map<String, String>> mitmHostnameIssues(Ref ref) async {
+  _watchMitmManagement(ref);
   final hostname = ref.watch(
     patchClashConfigProvider.select((state) => state.mitm.hostname),
   );
-  final issues = await _issuesOf(ref, MitmRules(hostname: hostname));
-  return issues[MitmList.hostname] ?? const {};
+  if (hostname.isEmpty) {
+    return const {};
+  }
+  final check = await _checkOf(ref, MitmRules(hostname: hostname));
+  return check.issues[MitmList.hostname] ?? const {};
 }
 
-Future<Map<MitmList, Map<String, String>>> _issuesOf(
-  Ref ref,
-  MitmRules mitm,
-) async {
-  final issues = await ref.read(coreHandlerProvider).validateMitm(mitm);
-  return {
-    for (final MapEntry(key: list, value: lines) in issues.entries)
+typedef _MitmLineCheck = ({
+  Map<MitmList, Map<String, String>> issues,
+  Map<MitmList, Map<String, MitmLineView>> views,
+});
+
+Future<_MitmLineCheck> _checkOf(Ref ref, MitmRules mitm) async {
+  final check = await (await mitmManagementApi(ref)).checkMitmRules(mitm);
+  Map<MitmList, Map<String, T>> byLine<T>(Map<MitmList, Map<int, T>> lists) => {
+    for (final MapEntry(key: list, value: lines) in lists.entries)
       list: {
-        for (final MapEntry(key: index, value: issue) in lines.entries)
-          mitm.linesOf(list)[index]: issue,
+        for (final MapEntry(key: index, :value) in lines.entries)
+          ?mitm.linesOf(list).elementAtOrNull(index): value,
       },
+  };
+  return (issues: byLine(check.issues), views: byLine(check.views));
+}
+
+/// A line of one of a module's lists, as the module writes it, with how the
+/// Core reads it or why it does not apply.
+typedef MitmModuleLine = ({
+  int line,
+  String text,
+  String? issue,
+  MitmLineView? view,
+});
+
+typedef MitmModuleDetails = ({
+  MitmModuleRead read,
+  Map<MitmList, List<MitmModuleLine>> lists,
+  String source,
+});
+
+typedef MitmHostRow = ({String host, bool exclude, String? issue});
+
+String mitmHostText(MitmHostEntry entry) => switch (entry.port) {
+  final port? when entry.host.contains(':') => '[${entry.host}]:$port',
+  final port? => '${entry.host}:$port',
+  null => entry.host,
+};
+
+/// An issue the Core gives no item for stays with its whole line.
+bool _reasonsCover(MitmLineView? view) =>
+    view is MitmHostsView && view.entries.any((entry) => entry.reason != null);
+
+final _hostRows = Expando<List<MitmHostRow>>();
+final _hostSearchTexts = Expando<({String excluded, List<String> texts})>();
+
+extension MitmModuleDetailsExt on MitmModuleDetails {
+  MitmNetwork get network => MitmNetwork.fromCoreJson(read.network);
+
+  /// Nothing in it applies or is left out of a section: not a module at all.
+  bool get isEmpty =>
+      read.rules.isEmpty &&
+      read.ruleSets.isEmpty &&
+      read.arguments.isEmpty &&
+      read.resources.isEmpty &&
+      read.declaredScripts.isEmpty &&
+      network.isEmpty &&
+      lists.values.every((lines) => lines.isEmpty) &&
+      read.ignored.every(
+        (line) => line.reason == 'section' && line.detail == null,
+      );
+
+  List<String> hostsOf(MitmList list) => [
+    for (final line in lists[list] ?? const <MitmModuleLine>[])
+      if (line.view case MitmHostsView(:final entries))
+        for (final entry in entries)
+          if (!entry.exclude && entry.reason == null)
+            entry.port == null ? entry.host : '${entry.host}:${entry.port}',
+  ];
+
+  List<MitmHostRow> get hostRows => _hostRows[lists] ??= [
+    for (final line
+        in lists[MitmList.hostname] ?? const <MitmModuleLine>[]) ...[
+      if (line.view case MitmHostsView(:final entries))
+        for (final entry in entries)
+          (
+            host: mitmHostText(entry),
+            exclude: entry.exclude,
+            issue: entry.reason,
+          ),
+      if (line.issue case final issue? when !_reasonsCover(line.view))
+        (host: line.text, exclude: false, issue: issue),
+    ],
+  ];
+
+  /// What a search matches in each of [hostRows], made once per label for
+  /// the excluded ones: the rows are records, which an [Expando] cannot key.
+  List<String> hostSearchTexts(String excluded) {
+    final rows = hostRows;
+    if (_hostSearchTexts[rows] case final cached?
+        when cached.excluded == excluded) {
+      return cached.texts;
+    }
+    final texts = [
+      for (final row in rows)
+        SearchQuery.textOf([row.host, row.issue, if (row.exclude) excluded]),
+    ];
+    _hostSearchTexts[rows] = (excluded: excluded, texts: texts);
+    return texts;
+  }
+
+  List<String> get clientSources => [
+    for (final line
+        in lists[MitmList.clientSourceAddress] ?? const <MitmModuleLine>[])
+      if (line.view case MitmSourcesView(:final entries))
+        for (final entry in entries)
+          if (!entry.exclude) entry.network,
+  ];
+}
+
+Future<MitmModuleDetails> readMitmModule(
+  Ref ref,
+  MitmModule module,
+  String source,
+) async => (await mitmManagementApi(ref)).getMitmModuleRead(
+      source,
+      arguments: module.arguments,
+      attachments: mitmAttachments(module),
+      language: mitmModuleLanguage,
+      map: _detailsOf(source),
+    );
+
+/// Keep `ref` out of the closure sent to the decoding isolate.
+MitmModuleDetails Function(MitmModuleRead, MitmCheck) _detailsOf(
+  String source,
+) =>
+    (read, check) => mitmModuleDetailsOf(source, read, check);
+
+MitmModuleDetails mitmModuleDetailsOf(
+  String source,
+  MitmModuleRead read,
+  MitmCheck check,
+) {
+  final lines = source.split(RegExp(r'\r\n|\r|\n'));
+  return (
+    read: read,
+    source: source,
+    lists: {
+      for (final list in MitmList.values)
+        list: [
+          for (final index in {
+            ...?check.views[list]?.keys,
+            ...?check.issues[list]?.keys,
+          }.sorted((a, b) => a.compareTo(b)))
+            (
+              line: index,
+              text: lines.elementAtOrNull(index - 1)?.trim() ?? '',
+              issue: check.issues[list]?[index],
+              view: check.views[list]?[index],
+            ),
+        ],
+    },
+  );
+}
+
+/// A module that fails to read adds nothing, so the VPN can still start.
+@riverpod
+Future<List<({MitmModule module, MitmModuleDetails details})>>
+enabledMitmModules(Ref ref) async {
+  if (!ref.watch(
+    patchClashConfigProvider.select((state) => state.mitm.enable),
+  )) {
+    return const [];
+  }
+  final modules = await ref.watch(mitmModulesProvider.future);
+  final read = <({MitmModule module, MitmModuleDetails details})>[];
+  for (final module in modules.where((module) => module.enabled)) {
+    try {
+      final details = await ref.watch(
+        mitmModuleContentProvider(module.id).future,
+      );
+      if (details != null &&
+          (module.accepted == true ||
+              (!details.read.asksConsent &&
+                  details.read.declaredScripts.isEmpty))) {
+        read.add((module: module, details: details));
+      }
+    } catch (e) {
+      commonPrint.log(
+        'MITM module ${module.name}: ${compactError(e)}',
+        logLevel: coreFailureLogLevel(e),
+      );
+    }
+  }
+  return read;
+}
+
+typedef MitmNetworkChangeState = ({
+  MitmNetworkChange change,
+  bool overridesYours,
+  String? replacedBy,
+});
+
+/// A list goes over the user's only when it replaces it whole, a per-domain
+/// entry only where the user wrote that domain.
+bool mitmChangeOverridesUser(
+  MitmNetworkChange change, {
+  required ProfileOverrides overrides,
+  required Map<String, String> hosts,
+  required List<String>? androidExclusions,
+}) {
+  bool dnsKey(DnsOverrideKey key) => overrides.dnsOverrideKeys.contains(key);
+  return switch (change.key) {
+    MitmNetworkKey.nameserver =>
+      change.replaces && dnsKey(DnsOverrideKey.nameserver),
+    MitmNetworkKey.defaultNameserver =>
+      change.replaces && dnsKey(DnsOverrideKey.defaultNameserver),
+    MitmNetworkKey.fakeIpFilter =>
+      change.replaces && dnsKey(DnsOverrideKey.fakeIpFilter),
+    MitmNetworkKey.nameserverPolicy =>
+      dnsKey(DnsOverrideKey.nameserverPolicy) &&
+          overrides.dns.nameserverPolicy.containsKey(change.entry),
+    MitmNetworkKey.hosts => hosts.containsKey(change.entry),
+    MitmNetworkKey.routeExcludeAddress =>
+      change.replaces &&
+          (androidExclusions?.isNotEmpty ??
+              overrides.tunOverrideKeys.contains(
+                TunOverrideKey.routeExcludeAddress,
+              )),
+    MitmNetworkKey.bypassDomain => change.replaces,
+    MitmNetworkKey.routeAddress => false,
   };
 }
 
-typedef MitmModuleDetails = ({
-  MitmModuleContent content,
-  Map<MitmList, Map<String, String>> issues,
+@riverpod
+Future<List<MitmNetworkChangeState>> mitmModuleNetworkChanges(
+  Ref ref,
+  int id,
+) async {
+  final overrides = ref.watch(
+    profileOverridesProvider(ref.watch(currentProfileIdProvider)),
+  );
+  final hosts = ref.watch(
+    patchClashConfigProvider.select((state) => state.hosts),
+  );
+  final androidExclusions = system.isAndroid
+      ? ref.watch(
+          patchClashConfigProvider.select(
+            (state) => state.tun.routeExcludeAddress,
+          ),
+        )
+      : null;
+  final changes =
+      (await ref.watch(
+        mitmModuleContentProvider(id).future,
+      ))?.network.changes ??
+      const [];
+  if (changes.isEmpty) {
+    return const [];
+  }
+  final modules = await ref.watch(mitmModulesProvider.future);
+  final later = <(String, MitmNetwork)>[];
+  for (final module in modules.skipWhile((module) => module.id != id).skip(1)) {
+    if (!module.enabled) {
+      continue;
+    }
+    final MitmModuleDetails? details;
+    try {
+      details = await ref.watch(mitmModuleContentProvider(module.id).future);
+    } catch (_) {
+      continue;
+    }
+    if (details != null && !details.network.isEmpty) {
+      later.add((module.name, details.network));
+    }
+  }
+  return [
+    for (final change in changes)
+      (
+        change: change,
+        overridesYours: mitmChangeOverridesUser(
+          change,
+          overrides: overrides,
+          hosts: hosts,
+          androidExclusions: androidExclusions,
+        ),
+        replacedBy: later
+            .lastWhereOrNull((module) => change.replacedBy(module.$2))
+            ?.$1,
+      ),
+  ];
+}
+
+typedef MitmTakeover = ({
+  Map<MitmNetworkKey, String> keys,
+  Map<String, String> hosts,
+  Map<String, String> nameserverPolicy,
 });
 
-MitmModuleContent _parseModuleSource(MitmModuleSource source) =>
-    parseMitmModule(
-      source.content,
-      values: source.arguments,
-      resources: source.resources,
-    );
-
-/// Null while the module's content is not on disk.
+/// The module that last replaces each setting, for the setting's own page to
+/// name; a module that only adds to a list leaves it the user's.
 @riverpod
-Future<MitmModuleDetails?> mitmModuleDetails(Ref ref, int id) async {
-  final module = ref.watch(
-    mitmModulesProvider.select(
-      (state) => state.value?.firstWhereOrNull((item) => item.id == id),
-    ),
-  );
-  if (module == null) {
-    return null;
+Future<MitmTakeover> mitmTakeover(Ref ref) async {
+  final keys = <MitmNetworkKey, String>{};
+  final hosts = <String, String>{};
+  final nameserverPolicy = <String, String>{};
+  for (final enabled in await ref.watch(enabledMitmModulesProvider.future)) {
+    final name = enabled.module.name;
+    for (final change in enabled.details.network.changes) {
+      switch (change.key) {
+        case MitmNetworkKey.hosts:
+          hosts[change.entry!] = name;
+        case MitmNetworkKey.nameserverPolicy:
+          nameserverPolicy[change.entry!] = name;
+        case final key when change.replaces:
+          keys[key] = name;
+        default:
+          break;
+      }
+    }
   }
-  final file = File(join(await appPath.mitmModulesDirPath, module.fileName));
-  if (!await file.exists()) {
-    return null;
-  }
-  final content = await compute(
-    _parseModuleSource,
-    MitmModuleSource(
-      content: await file.readAsString(),
-      arguments: module.arguments,
-      resources: module.resources,
-    ),
-  );
-  return (content: content, issues: await _issuesOf(ref, content.mitm));
+  return (keys: keys, hosts: hosts, nameserverPolicy: nameserverPolicy);
 }
+
+@riverpod
+Future<MitmNetwork> mitmModuleNetwork(Ref ref) async => MitmNetwork.merge(
+  (await ref.watch(
+    enabledMitmModulesProvider.future,
+  )).map((module) => module.details.network),
+);
+
+/// The modules in force by the names the profile gives them.
+@riverpod
+Future<Map<String, MitmModuleStatus>> mitmModuleStatus(Ref ref) async {
+  _watchMitmManagement(ref);
+  final modules = await (await mitmManagementApi(ref)).getMitmModuleStatus();
+  return {for (final module in modules) module.name: module};
+}
+
+Duration? _noRetry(int retryCount, Object error) => null;
+
+/// Null while the module's file is not on disk.
+@Riverpod(retry: _noRetry)
+class MitmModuleContent extends _$MitmModuleContent {
+  static const _readAgainSeconds = [1, 2, 4, 8, 16, 32, 60];
+
+  @override
+  Future<MitmModuleDetails?> build(int id) async {
+    final ref = this.ref;
+    final module = ref.watch(
+      mitmModulesProvider.select(
+        (state) => state.value?.firstWhereOrNull((item) => item.id == id),
+      ),
+    );
+    if (module == null) {
+      return null;
+    }
+    final ready = _watchMitmManagement(ref);
+    MitmModuleDetails? details;
+    try {
+      return details = await _read(ref, module);
+    } finally {
+      if (details == null && ready && module.enabled && ref.mounted) {
+        _readAgainLater(ref, module, 0);
+      }
+    }
+  }
+
+  Future<MitmModuleDetails?> _read(Ref ref, MitmModule module) async {
+    final text = await mitmModuleText(module);
+    return text == null ? null : readMitmModule(ref, module, text);
+  }
+
+  // Not Riverpod's retry, which holds `future`, and so every apply, until it ends.
+  void _readAgainLater(Ref ref, MitmModule module, int attempt) {
+    final seconds =
+        _readAgainSeconds[min(attempt, _readAgainSeconds.length - 1)];
+    final timer = Timer(Duration(seconds: seconds), () async {
+      final result = await AsyncValue.guard(() => _read(ref, module));
+      if (!ref.mounted) return;
+      state = result;
+      if (result.value == null) _readAgainLater(ref, module, attempt + 1);
+    });
+    ref.onDispose(timer.cancel);
+  }
+}
+
+Future<String?> mitmModuleText(MitmModule module) async {
+  final file = File(join(await appPath.mitmModulesDirPath, module.fileName));
+  if (!await file.exists()) return null;
+  return compute(_readModuleText, file.path);
+}
+
+/// A module runs to hundreds of kilobytes, too long to decode on the UI isolate
+/// while a page that shows it moves in.
+String _readModuleText(String path) => File(path).readAsStringSync();

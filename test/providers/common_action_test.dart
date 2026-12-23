@@ -1,10 +1,6 @@
 import 'dart:async';
 
-import 'package:drift/native.dart';
-import 'package:fl_clash/core/controller.dart';
-import 'package:fl_clash/core/external_controller.dart';
-import 'package:fl_clash/core/interface.dart';
-import 'package:fl_clash/database/database.dart' as db;
+import 'package:fl_clash/core/core.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/action.dart';
@@ -17,34 +13,18 @@ import 'package:mocktail/mocktail.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:riverpod/riverpod.dart';
 
-class MockCoreHandlerInterface extends Mock implements CoreHandlerInterface {}
-
-class _FakeExternalControllerClient extends ExternalControllerClient {
-  _FakeExternalControllerClient(this.snapshot)
-    : super(baseUri: Uri.parse('http://127.0.0.1:1'));
-
-  final ExternalControllerSnapshot? snapshot;
-  int fetchConnectionsCalls = 0;
-  Completer<void>? fetchGate;
-
-  @override
-  Future<ExternalControllerSnapshot?> fetchConnections() async {
-    fetchConnectionsCalls++;
-    await fetchGate?.future;
-    return snapshot;
-  }
-}
+import '../helpers/core_mocks.dart';
 
 const runningVersion = '0.8.96';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late MockCoreHandlerInterface core;
-  late db.Database testDatabase;
+  late CoreMocks mocks;
+
+  setUp(() => mocks = coreMocks());
 
   setUpAll(() {
-    core = MockCoreHandlerInterface();
     globalState.packageInfo = PackageInfo(
       appName: 'FlClash',
       packageName: 'com.follow.clash',
@@ -53,21 +33,9 @@ void main() {
     );
   });
 
-  setUp(() {
-    reset(core);
-    testDatabase = db.Database(NativeDatabase.memory());
-    db.database = testDatabase;
-  });
-
-  tearDown(() async {
-    await testDatabase.close();
-  });
-
   ProviderContainer buildContainer() {
     final container = ProviderContainer(
-      overrides: [
-        coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
-      ],
+      overrides: [coreHandlerProvider.overrideWithValue(mocks.controller)],
     );
     addTearDown(container.dispose);
     return container;
@@ -106,144 +74,168 @@ void main() {
     });
   });
 
-  group('CommonAction.updateTraffic', () {
-    test('records nothing and never asks the core when 9090 is gone', () async {
+  group('CommonAction.setTrafficFeed', () {
+    late StreamController<TrafficSample> feed;
+
+    ProviderContainer buildFeedContainer({bool connected = true}) {
       final container = buildContainer();
-      final before = container.read(totalTrafficProvider);
-
-      await container.read(commonActionProvider.notifier).updateTraffic();
-
-      expect(container.read(trafficsProvider).list, isEmpty);
-      expect(container.read(totalTrafficProvider), before);
-      verifyNever(() => core.getTraffic(any()));
-      verifyNever(() => core.getTotalTraffic(any()));
-      verifyNever(() => core.getTraffic(any()));
-      verifyNever(() => core.getTotalTraffic(any()));
-    });
-  });
-
-  group('CommonAction.updateTraffic via the external controller', () {
-    const snapshot = ExternalControllerSnapshot(
-      uploadTotal: 5000,
-      downloadTotal: 9000,
-      connections: [],
-    );
-
-    (ProviderContainer, _FakeExternalControllerClient) buildExternalContainer(
-      ExternalControllerSnapshot? snapshot,
-    ) {
-      final client = _FakeExternalControllerClient(snapshot);
-      final container = ProviderContainer(
-        overrides: [
-          coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
-          externalControllerClientProvider.overrideWithValue(client),
-        ],
-      );
-      addTearDown(container.dispose);
-      return (container, client);
+      container.read(commonActionProvider);
+      if (connected) {
+        container.read(coreStatusProvider.notifier).value =
+            CoreStatus.connected;
+      }
+      return container;
     }
 
-    test('takes the totals from 9090 and never asks the core', () async {
-      final (container, client) = buildExternalContainer(snapshot);
+    void stubFeed() {
       when(
-        () => core.getTraffic(any()),
-      ).thenAnswer((_) async => const Traffic(up: 10, down: 20));
-      when(
-        () => core.getTotalTraffic(any()),
-      ).thenAnswer((_) async => const Traffic(up: 100, down: 200));
-
-      await container.read(commonActionProvider.notifier).updateTraffic();
-
-      expect(
-        container.read(totalTrafficProvider),
-        const Traffic(up: 5000, down: 9000),
-      );
-      expect(client.fetchConnectionsCalls, 1);
-      verifyNever(() => core.getTraffic(any()));
-      verifyNever(() => core.getTotalTraffic(any()));
-      verifyNever(() => core.getTraffic(any()));
-      verifyNever(() => core.getTotalTraffic(any()));
-    });
-
-    test('records nothing when 9090 is unreachable', () async {
-      final (container, client) = buildExternalContainer(null);
-      final before = container.read(totalTrafficProvider);
-
-      await container.read(commonActionProvider.notifier).updateTraffic();
-
-      expect(container.read(trafficsProvider).list, isEmpty);
-      expect(container.read(totalTrafficProvider), before);
-      expect(client.fetchConnectionsCalls, 1);
-      verifyNever(() => core.getTraffic(any()));
-      verifyNever(() => core.getTotalTraffic(any()));
-      verifyNever(() => core.getTraffic(any()));
-      verifyNever(() => core.getTotalTraffic(any()));
-    });
-
-    test(
-      'drops concurrent in-flight updates while one is in progress',
-      () async {
-        final (container, client) = buildExternalContainer(snapshot);
-        final gate = client.fetchGate = Completer<void>();
-
-        final first = container
-            .read(commonActionProvider.notifier)
-            .updateTraffic();
-        final second = container
-            .read(commonActionProvider.notifier)
-            .updateTraffic();
-
-        await expectLater(second, completes);
-        gate.complete();
-        await first;
-
-        expect(client.fetchConnectionsCalls, 1);
-      },
-    );
-  });
-
-  group('CommonAction.updateTraffic without 9090', () {
-    (ProviderContainer, _FakeExternalControllerClient) buildNoXpcContainer() {
-      final client = _FakeExternalControllerClient(null);
-      final container = ProviderContainer(
-        overrides: [
-          coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
-          externalControllerClientProvider.overrideWithValue(client),
-        ],
-      );
-      addTearDown(container.dispose);
-      return (container, client);
+        () => mocks.api.watchTraffic(
+          intervalMs: any(named: 'intervalMs'),
+          onlyProxy: any(named: 'onlyProxy'),
+          changesOnly: any(named: 'changesOnly'),
+        ),
+      ).thenAnswer((_) => feed.stream);
     }
 
-    test('never asks the core when 9090 is unreachable', () async {
-      final (container, client) = buildNoXpcContainer();
-
-      await container.read(commonActionProvider.notifier).updateTraffic();
-      await container.read(commonActionProvider.notifier).updateTraffic();
-
-      expect(client.fetchConnectionsCalls, 2);
-      expect(
-        container.read(totalTrafficProvider),
-        const Traffic(up: 0, down: 0),
-      );
-      verifyNever(() => core.getTraffic(any()));
-      verifyNever(() => core.getTotalTraffic(any()));
-      verifyNever(() => core.getTraffic(any()));
-      verifyNever(() => core.getTotalTraffic(any()));
+    setUp(() {
+      feed = StreamController<TrafficSample>.broadcast();
+      stubFeed();
     });
-  });
 
-  group('CommonAction.autoCheckUpdate', () {
-    test('returns without a network call when the setting is off', () async {
-      final container = buildContainer();
+    tearDown(() => feed.close());
+
+    test('records the sampled traffic and the running total', () async {
+      final container = buildFeedContainer();
       container
           .read(appSettingProvider.notifier)
-          .update((state) => state.copyWith(autoCheckUpdate: false));
+          .update((state) => state.copyWith(onlyStatisticsProxy: true));
 
-      await expectLater(
-        container.read(commonActionProvider.notifier).autoCheckUpdate(),
-        completion(isFalse),
+      container
+          .read(commonActionProvider.notifier)
+          .setTrafficFeed(TrafficFeed.everySecond);
+      feed.add(
+        const TrafficSample(up: 10, down: 20, totalUp: 100, totalDown: 200),
       );
+      await pumpEventQueue();
+
+      expect(container.read(trafficsProvider).list.last.up, 10);
+      expect(container.read(trafficsProvider).list.last.down, 20);
+      expect(
+        container.read(totalTrafficProvider),
+        const Traffic(up: 100, down: 200),
+      );
+      verify(
+        () => mocks.api.watchTraffic(
+          intervalMs: 1000,
+          onlyProxy: true,
+          changesOnly: false,
+        ),
+      ).called(1);
+    });
+
+    test('does not subscribe while the core is not connected', () async {
+      final container = buildFeedContainer(connected: false);
+
+      container
+          .read(commonActionProvider.notifier)
+          .setTrafficFeed(TrafficFeed.everySecond);
+      await pumpEventQueue();
+
+      expect(feed.hasListener, isFalse);
+
+      container.read(coreStatusProvider.notifier).value = CoreStatus.connected;
+      await pumpEventQueue();
+
+      expect(feed.hasListener, isTrue);
+    });
+
+    test('ends the subscription when the feed is turned off', () async {
+      final container = buildFeedContainer();
+      final action = container.read(commonActionProvider.notifier);
+
+      action.setTrafficFeed(TrafficFeed.everySecond);
+      await pumpEventQueue();
+      expect(feed.hasListener, isTrue);
+
+      action.setTrafficFeed(TrafficFeed.off);
+      await pumpEventQueue();
+      expect(feed.hasListener, isFalse);
+    });
+
+    test('turning the feed on twice subscribes once', () async {
+      final container = buildFeedContainer();
+      final action = container.read(commonActionProvider.notifier);
+
+      action
+        ..setTrafficFeed(TrafficFeed.everySecond)
+        ..setTrafficFeed(TrafficFeed.everySecond);
+
+      verify(
+        () => mocks.api.watchTraffic(
+          intervalMs: any(named: 'intervalMs'),
+          onlyProxy: any(named: 'onlyProxy'),
+          changesOnly: any(named: 'changesOnly'),
+        ),
+      ).called(1);
+    });
+
+    test('a feed of changes asks for changed samples only, and moving '
+        'between feeds subscribes again', () async {
+      final container = buildFeedContainer();
+      final action = container.read(commonActionProvider.notifier);
+
+      action.setTrafficFeed(TrafficFeed.changesOnly);
+      verify(
+        () => mocks.api.watchTraffic(
+          intervalMs: 1000,
+          onlyProxy: any(named: 'onlyProxy'),
+          changesOnly: true,
+        ),
+      ).called(1);
+
+      action.setTrafficFeed(TrafficFeed.everySecond);
+      verify(
+        () => mocks.api.watchTraffic(
+          intervalMs: 1000,
+          onlyProxy: any(named: 'onlyProxy'),
+          changesOnly: false,
+        ),
+      ).called(1);
+      await pumpEventQueue();
+      expect(feed.hasListener, isTrue);
+    });
+
+    test('resubscribes with the new filter when it changes', () async {
+      final container = buildFeedContainer();
+      container
+          .read(commonActionProvider.notifier)
+          .setTrafficFeed(TrafficFeed.everySecond);
+
+      container
+          .read(appSettingProvider.notifier)
+          .update((state) => state.copyWith(onlyStatisticsProxy: true));
+
+      verify(
+        () => mocks.api.watchTraffic(
+          intervalMs: 1000,
+          onlyProxy: true,
+          changesOnly: false,
+        ),
+      ).called(1);
+    });
+
+    test('keeps the total untouched when the feed fails', () async {
+      final container = buildFeedContainer();
+      final before = container.read(totalTrafficProvider);
+      container
+          .read(commonActionProvider.notifier)
+          .setTrafficFeed(TrafficFeed.everySecond);
+
+      feed.addError(StateError('core down'));
+      await pumpEventQueue();
+
+      expect(container.read(totalTrafficProvider), before);
+      expect(feed.hasListener, isTrue);
     });
   });
 }

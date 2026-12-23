@@ -14,110 +14,195 @@ class _DelayTestTarget {
 
 typedef _DelayTestBatch = ({List<Proxy> proxies, String? testUrl});
 
-class _DelayTestJob {
-  _DelayTestJob(Iterable<String> keys, this.timeout) : held = keys.toSet();
-
-  final Set<String> held;
-  final Duration timeout;
-  final Set<String> startedOnDispatch = {};
-  bool cancelled = false;
+/// The tests queued or running, shared by every request until all have settled.
+class _DelayWindow {
+  final TaskPool pool = TaskPool(maxConcurrentDelayTests);
+  final Map<String, Future<void>> probes = {};
+  final Completer<void> cancelled = Completer<void>();
 }
-
-typedef _ProxyChangeOutcome = ({
-  ChangeProxyResult result,
-  bool appliedToRoutingCore,
-});
 
 @Riverpod(keepAlive: true)
 class ProxiesAction extends _$ProxiesAction {
   CoreController get _core => ref.read(coreHandlerProvider);
 
-  final TaskPool _delayTestPool = TaskPool(maxConcurrentDelayTests);
-
-  final List<_DelayTestJob> _delayTestJobs = [];
-
-  final List<Delay> _bufferedDelays = [];
-
-  final List<String> _bufferedStarts = [];
-
-  final List<String> _bufferedFinishes = [];
-
-  Timer? _delayFlushTimer;
+  _DelayWindow? _delayWindow;
 
   final Map<String, String> _pendingSelectedRollback = {};
 
-  ({
-    int profileId,
-    String path,
-    DateTime modified,
-    int size,
-    List<String> names,
-  })?
-  _cachedGroupOrder;
+  Future<void>? _groupBuild;
+
+  Future<void>? _nextGroupBuild;
+
+  /// Outlives a failed watch, so that the next reload reopens it.
+  StreamSubscription<ProxyUpdate>? _groupsFeed;
+
+  Completer<void> _groupsSnapshot = Completer<void>()..complete();
 
   @override
   void build() {
-    ref.onDispose(() => _delayFlushTimer?.cancel());
+    ref.onDispose(() => _delayWindow?.cancelled.complete());
+    ref.onDispose(closeGroupsFeed);
     ref.listen(coreStatusProvider, (_, next) {
-      if (next != CoreStatus.connected) {
+      if (next != CoreStatus.connected && !_useAppCore) {
         cancelDelayTests();
       }
+      syncGroupsFeed();
+      unawaited(syncExternalProviders());
     });
-    // The route going live means the extension core is reachable again, so
-    // re-fetch the reads that failed while it was not.
-    ref.listen(routeTrackerProvider, (previous, next) {
-      if (next.live && previous?.live != true) {
-        if (ref.read(groupsProvider).isEmpty) {
-          updateGroupsDebounce();
-        }
-        ref.invalidate(activeRulesProvider);
-      }
+    ref.listen(appCoreRunningProvider, (_, _) {
+      syncGroupsFeed();
+      unawaited(syncExternalProviders());
     });
-    ref.listen(currentProfileIdProvider, (previous, next) {
-      if (previous != next) {
-        clearGroupsOnProfileSwitch(isIOS: system.isIOS);
-      }
-    });
-    ref.listen(effectiveModeProvider, (previous, next) {
-      if (previous != next) {
-        updateGroupsDebounce();
-      }
+    ref.listen(suspendProvider, (_, _) {
+      syncGroupsFeed();
+      unawaited(syncExternalProviders());
     });
   }
 
   void cancelDelayTests() {
-    for (final job in _delayTestJobs) {
-      job.cancelled = true;
-      job.held.clear();
-    }
-    _delayFlushTimer?.cancel();
-    _delayFlushTimer = null;
-    _bufferedDelays.clear();
-    _bufferedStarts.clear();
-    _bufferedFinishes.clear();
+    final window = _delayWindow;
+    _delayWindow = null;
+    window?.cancelled.complete();
     ref.read(pendingDelayTestsProvider.notifier).clear();
   }
 
-  void _scheduleDelayFlush() {
-    _delayFlushTimer ??= Timer(renderThrottleDuration, _flushDelayResults);
+  var _feedFromAppCore = false;
+
+  /// Tunnel Core when connected, else the in-app Core while the play
+  /// button has it running, else no feed and an empty page.
+  bool get _useAppCore =>
+      system.isIOS &&
+      ref.read(coreStatusProvider) != CoreStatus.connected &&
+      ref.read(appCoreRunningProvider) &&
+      !ref.read(suspendProvider);
+
+  void openGroupsFeed() {
+    ref.read(proxyWorkerProvider).onFailed = _recoverGroupsFeed;
+    _feedFromAppCore = false;
+    _watchGroups();
   }
 
-  void _flushDelayResults() {
-    _delayFlushTimer?.cancel();
-    _delayFlushTimer = null;
-    if (_bufferedDelays.isNotEmpty) {
-      final delays = List.of(_bufferedDelays);
-      _bufferedDelays.clear();
-      ref.read(delayDataSourceProvider.notifier).setDelays(delays);
+  void syncGroupsFeed() {
+    if (!system.isIOS) {
+      return;
     }
-    if (_bufferedStarts.isNotEmpty || _bufferedFinishes.isNotEmpty) {
-      final started = List.of(_bufferedStarts);
-      final finished = List.of(_bufferedFinishes);
-      _bufferedStarts.clear();
-      _bufferedFinishes.clear();
-      ref
-          .read(pendingDelayTestsProvider.notifier)
-          .apply(started: started, finished: finished);
+    if (_useAppCore) {
+      if (_groupsFeed == null || !_feedFromAppCore) {
+        ref.read(proxyWorkerProvider).onFailed = _recoverGroupsFeed;
+        _feedFromAppCore = true;
+        _watchGroups();
+      }
+    } else if (ref.read(coreStatusProvider) == CoreStatus.connected) {
+      if (_groupsFeed == null || _feedFromAppCore) {
+        openGroupsFeed();
+      }
+    } else {
+      closeGroupsFeed();
+      _feedFromAppCore = false;
+      ref.read(groupsProvider.notifier).value = const [];
+    }
+  }
+
+  void closeGroupsFeed() {
+    unawaited(_groupsFeed?.cancel());
+    _groupsFeed = null;
+    // A cancelled watch reports nothing more.
+    _releaseGroupsWaiters();
+  }
+
+  /// A new watch lists at once what the open one reports only after a debounce.
+  Future<void> reloadGroups() {
+    if (_groupsFeed != null) {
+      _watchGroups();
+    }
+    return groupsListed();
+  }
+
+  Future<void> groupsListed() async {
+    await _groupsSnapshot.future;
+    if (ref.mounted) {
+      await updateGroups();
+    }
+  }
+
+  void _watchGroups() {
+    if (_feedFromAppCore) {
+      unawaited(_watchAppCoreGroups());
+      return;
+    }
+    _listenGroups(_core.api.watchProxies());
+  }
+
+  Future<void> _watchAppCoreGroups() async {
+    try {
+      final api = await _core.appCoreApi;
+      if (_feedFromAppCore) {
+        _listenGroups(api.watchProxies());
+      }
+    } catch (error) {
+      commonPrint.log(
+        'app core proxies feed: ${compactError(error)}',
+        logLevel: coreFailureLogLevel(error),
+      );
+      _releaseGroupsWaiters();
+    }
+  }
+
+  void _listenGroups(Stream<ProxyUpdate> updates) {
+    unawaited(_groupsFeed?.cancel());
+    if (_groupsSnapshot.isCompleted) {
+      _groupsSnapshot = Completer<void>();
+    }
+    final worker = ref.read(proxyWorkerProvider);
+    _groupsFeed = updates.listen(
+      (update) {
+        worker.apply(update);
+        if (update is ProxiesReset) {
+          _releaseGroupsWaiters();
+        }
+        unawaited(updateGroups());
+      },
+      onError: (Object error) {
+        commonPrint.log(
+          'proxies feed: ${compactError(error)}',
+          logLevel: coreFailureLogLevel(error),
+        );
+        _releaseGroupsWaiters();
+      },
+      onDone: _releaseGroupsWaiters,
+    );
+  }
+
+  void _releaseGroupsWaiters() {
+    if (!_groupsSnapshot.isCompleted) {
+      _groupsSnapshot.complete();
+    }
+  }
+
+  void _recoverGroupsFeed(Object error) {
+    if (_groupsFeed == null) {
+      return;
+    }
+    commonPrint.log(
+      'proxy worker failed, reopening proxies feed: ${compactError(error)}',
+      logLevel: coreFailureLogLevel(error),
+    );
+    final worker = ref.read(proxyWorkerProvider);
+    // Rearmed only by a good build: a snapshot that always fails would loop.
+    worker
+      ..onFailed = null
+      ..onBuilt = () {
+        worker
+          ..onBuilt = null
+          ..onFailed = _recoverGroupsFeed;
+      };
+    try {
+      _watchGroups();
+    } catch (reopenError) {
+      commonPrint.log(
+        'proxies feed reopen failed: ${compactError(reopenError)}',
+        logLevel: coreFailureLogLevel(reopenError),
+      );
     }
   }
 
@@ -146,215 +231,65 @@ class ProxiesAction extends _$ProxiesAction {
     return ref.read(currentProfileProvider)?.selectedMap[groupName] ?? '';
   }
 
-  Future<void> updateGroups() async {
+  /// One build at a time; a call ends with the first build begun after it.
+  Future<void> updateGroups() {
+    if (_nextGroupBuild case final next?) {
+      return next;
+    }
+    final running = _groupBuild;
+    if (running == null) {
+      return _startGroupBuild();
+    }
+    return _nextGroupBuild = running.then((_) {
+      _nextGroupBuild = null;
+      return _startGroupBuild();
+    });
+  }
+
+  Future<void> _startGroupBuild() =>
+      _groupBuild = _buildGroups().whenComplete(() => _groupBuild = null);
+
+  Future<void> _buildGroups() async {
+    // Neither Core running: the worker still holds the last snapshot,
+    // and rebuilding from it would resurrect groups after core-off.
+    if (system.isIOS &&
+        ref.read(coreStatusProvider) != CoreStatus.connected &&
+        !_useAppCore &&
+        !ref.read(isStartProvider)) {
+      ref.read(groupsProvider.notifier).value = const [];
+      return;
+    }
     try {
-      final (:groups, :settled) = await retry(
-        task: () async {
-          final sortType = ref.read(
-            proxiesStyleSettingProvider.select((state) => state.sortType),
-          );
-          final delayMap = ref.read(delayDataSourceProvider);
-          final testUrl = ref.read(
-            patchClashConfigProvider.select((state) => state.testUrl),
-          );
-          final selectedMap = ref.read(
-            currentProfileProvider.select((state) => state?.selectedMap ?? {}),
-          );
-          final controllerGroups = await _groupsFromExternalController(
+      final sortType = ref.read(
+        proxiesStyleSettingProvider.select((state) => state.sortType),
+      );
+      final DelayMap delayMap = sortType == ProxiesSortType.delay
+          ? ref.read(delayDataSourceProvider)
+          : const {};
+      final groups = await ref
+          .read(proxyWorkerProvider)
+          .build(
             sortType: sortType,
             delayMap: delayMap,
-            selectedMap: selectedMap,
-            defaultTestUrl: testUrl,
-          );
-          if (controllerGroups != null) {
-            return (groups: controllerGroups, settled: true);
-          }
-          // iOS only: the extension never answers XPC, so there is no
-          // fallback when 9090 is gone; an empty read retries.
-          if (system.isIOS) {
-            return (groups: const <Group>[], settled: false);
-          }
-          try {
-            return (
-              groups: await _core.getProxiesGroups(
-                selectedMap: selectedMap,
-                sortType: sortType,
-                delayMap: delayMap,
-                defaultTestUrl: testUrl,
-                mode: ref.read(effectiveModeProvider),
+            defaultTestUrl: ref.read(
+              patchClashConfigProvider.select((state) => state.testUrl),
+            ),
+            selectedMap: ref.read(
+              currentProfileProvider.select(
+                (state) => state?.selectedMap ?? {},
               ),
-              settled: false,
-            );
-          } catch (e) {
-            commonPrint.log(
-              'updateGroups error: $e',
-              logLevel: coreFailureLogLevel(e),
-            );
-            return (groups: const <Group>[], settled: false);
-          }
-        },
-        retryIf: (res) => res.groups.isEmpty && !res.settled,
-      );
-      ref.read(groupsProvider.notifier).value = groups;
-      if (settled) {
-        ref.read(routeTrackerProvider.notifier).markControllerLive();
+            ),
+          );
+      if (groups == null || !ref.mounted) {
+        return;
       }
+      ref.read(groupsProvider.notifier).value = groups;
     } catch (e) {
-      // The Core failure path already runs inside the retry task above; a
-      // throw here only means ref.read hit a disposed container or the
-      // groupsProvider write itself failed.
       commonPrint.log(
         'updateGroups failed: $e',
         logLevel: coreFailureLogLevel(e),
       );
     }
-  }
-
-  // 9090 first; null reads as empty on iOS, where the extension never
-  // answers XPC, and falls back to the Core elsewhere. iOS takes the
-  // order from the profile file on every load, so a load that found
-  // nothing cannot pin the fallback order in place.
-  Future<List<Group>?> _groupsFromExternalController({
-    required ProxiesSortType sortType,
-    required DelayMap delayMap,
-    required Map<String, String> selectedMap,
-    required String defaultTestUrl,
-  }) async {
-    if (!externalControllerUp(
-      tunnelUp: ref.read(runningVpnOptionsProvider)?.enable == true,
-    )) {
-      return null;
-    }
-    final orderedGroupNames = await groupOrderForLoad(isIOS: system.isIOS);
-    final proxiesData = await ref
-        .read(externalControllerClientProvider)
-        .fetchProxiesData(orderedGroupNames: orderedGroupNames);
-    if (proxiesData == null) {
-      return null;
-    }
-    return toGroupsTask(
-      ComputeGroupsState(
-        proxiesData: proxiesData,
-        sortType: sortType,
-        delayMap: delayMap,
-        selectedMap: selectedMap,
-        defaultTestUrl: defaultTestUrl,
-        mode: ref.read(effectiveModeProvider),
-      ),
-    );
-  }
-
-  @visibleForTesting
-  Future<List<String>?> groupOrderForLoad({required bool isIOS}) async {
-    if (isIOS) return configGroupOrder();
-    final groups = ref.read(groupsProvider);
-    return groups.isEmpty ? null : [for (final group in groups) group.name];
-  }
-
-  @visibleForTesting
-  void clearGroupsOnProfileSwitch({required bool isIOS}) {
-    if (isIOS) {
-      ref.read(groupsProvider.notifier).value = const [];
-    }
-  }
-
-  // A script builds the groups the core loads, so for a script profile the
-  // applied config file holds their order; the subscription file only holds
-  // its raw nodes, and the stored state keeps no groups for subscriptions.
-  @visibleForTesting
-  Future<List<String>?> configGroupOrder() async {
-    final profileId = ref.read(currentProfileIdProvider);
-    if (profileId == null) {
-      _logGroupOrder('no current profile');
-      return null;
-    }
-    final setupState = await _setupStateOf(profileId);
-    final scriptContent = setupState == null
-        ? null
-        : await setupState.script?.content;
-    if (scriptContent?.isNotEmpty == true) {
-      final applied = await _appliedConfigGroupOrder(profileId);
-      if (applied.isNotEmpty) return applied;
-    }
-    final names = await _profileFileGroupOrder(profileId);
-    if (names.isNotEmpty) return names;
-    final stored = setupState == null
-        ? const <String>[]
-        : [for (final group in setupState.proxyGroups) group.name];
-    if (stored.isNotEmpty) return stored;
-    _logGroupOrder('profile file and stored state have no groups');
-    return null;
-  }
-
-  Future<SetupState?> _setupStateOf(int profileId) async {
-    try {
-      return await ref.read(setupStateProvider(profileId).future);
-    } catch (error) {
-      _logGroupOrder('stored state unreadable: $error');
-      return null;
-    }
-  }
-
-  Future<List<String>> _appliedConfigGroupOrder(int profileId) async {
-    late final String path;
-    try {
-      path = await appPath.configFilePath;
-    } catch (error) {
-      _logGroupOrder('cannot locate applied config: $error');
-      return const [];
-    }
-    return _fileGroupOrder(path, profileId);
-  }
-
-  Future<List<String>> _profileFileGroupOrder(int profileId) async {
-    late final String path;
-    try {
-      path = await appPath.getProfilePath(profileId.toString());
-    } catch (error) {
-      _logGroupOrder('cannot locate profile file: $error');
-      return const [];
-    }
-    return _fileGroupOrder(path, profileId);
-  }
-
-  Future<List<String>> _fileGroupOrder(String path, int profileId) async {
-    late final FileStat stat;
-    try {
-      stat = await FileStat.stat(path);
-    } catch (error) {
-      _logGroupOrder('cannot stat $path: $error');
-      return const [];
-    }
-    final cached = _cachedGroupOrder;
-    if (cached != null &&
-        cached.profileId == profileId &&
-        cached.path == path &&
-        cached.modified == stat.modified &&
-        cached.size == stat.size) {
-      return cached.names;
-    }
-    final names = await _readProfileGroupNames(path);
-    _cachedGroupOrder = (
-      profileId: profileId,
-      path: path,
-      modified: stat.modified,
-      size: stat.size,
-      names: names,
-    );
-    return names;
-  }
-
-  Future<List<String>> _readProfileGroupNames(String path) async {
-    try {
-      return await profileGroupNamesTask(path);
-    } catch (error) {
-      _logGroupOrder('cannot parse profile file: $error');
-      return const [];
-    }
-  }
-
-  void _logGroupOrder(String reason) {
-    commonPrint.log('configGroupOrder: $reason', logLevel: LogLevel.debug);
   }
 
   void updateCurrentGroupName(String groupName) {
@@ -373,10 +308,15 @@ class ProxiesAction extends _$ProxiesAction {
         .put(currentProfile.copyWith(unfoldSet: value));
   }
 
-  void setDelay(Delay delay) {
-    _bufferedDelays.add(delay);
-    _scheduleDelayFlush();
+  void setDelays(Iterable<Delay> delays) {
+    ref.read(delayDataSourceProvider.notifier).setDelays(delays);
   }
+
+  /// Stored picks reach the Core with the apply when the tunnel starts.
+  bool get _tunnelOff =>
+      system.isIOS &&
+      ref.read(coreStatusProvider) != CoreStatus.connected &&
+      !_useAppCore;
 
   Future<void> changeProxy({
     required String groupName,
@@ -387,52 +327,56 @@ class ProxiesAction extends _$ProxiesAction {
         _pendingSelectedRollback.remove(groupName) ??
         _currentSelectedName(groupName);
     profilesAction.updateCurrentSelectedMap(groupName, proxyName);
-    final ChangeProxyResult result;
-    final bool appliedToRoutingCore;
-    try {
-      final outcome = await _changeProxy(
-        ChangeProxyParams(groupName: groupName, proxyName: proxyName),
-      );
-      result = outcome.result;
-      appliedToRoutingCore = outcome.appliedToRoutingCore;
-      if (result.message.isNotEmpty) {
-        throw MessageException(result.message);
-      }
-    } catch (error) {
-      commonPrint.log(
-        'changeProxy($groupName -> $proxyName) failed: $error',
-        logLevel: coreFailureLogLevel(error),
-      );
-      profilesAction.updateCurrentSelectedMap(groupName, rollbackName);
-      dialogs.showBanner(
-        currentAppLocalizations.changeProxyFailedTip,
-        level: BannerLevel.error,
-      );
+    if (_tunnelOff) {
       return;
     }
-    var changed = result.changed;
-    if (!appliedToRoutingCore) {
-      if (await _syncSelectionToExternalController(groupName, proxyName)) {
-        changed = true; // The sync applied it to the extension, so reset.
-      } else {
+    if (_useAppCore) {
+      try {
+        await (await _core.appCoreApi).selectProxy(groupName, proxyName);
+      } catch (error) {
+        commonPrint.log(
+          'changeProxy($groupName -> $proxyName) app core failed: $error',
+          logLevel: coreFailureLogLevel(error),
+        );
         profilesAction.updateCurrentSelectedMap(groupName, rollbackName);
         dialogs.showBanner(
           currentAppLocalizations.changeProxyFailedTip,
           level: BannerLevel.error,
         );
       }
+      return;
+    }
+    final sync = ref.read(coreStateSyncProvider);
+    final bool changed;
+    sync.selectStarted(groupName);
+    try {
+      final result = await _core.api.selectProxy(groupName, proxyName);
+      sync.selectEnded(groupName, result.seq);
+      changed = result.changed;
+    } on CoreNotRunningException {
+      sync.selectEnded(groupName, null);
+      return;
+    } catch (error) {
+      commonPrint.log(
+        'changeProxy($groupName -> $proxyName) failed: $error',
+        logLevel: coreFailureLogLevel(error),
+      );
+      profilesAction.updateCurrentSelectedMap(groupName, rollbackName);
+      sync.selectEnded(groupName, null);
+      dialogs.showBanner(
+        currentAppLocalizations.changeProxyFailedTip,
+        level: BannerLevel.error,
+      );
+      return;
     }
     if (!changed) {
       return;
     }
     try {
-      if (ref.read(runningVpnOptionsProvider)?.enable == true) {
-        if (ref.read(appSettingProvider).closeConnections) {
-          await _closeConnectionsAfterSelection();
-        } else if (!await _resetResolverViaExternalController() &&
-            !system.isIOS) {
-          await _core.resetConnections();
-        }
+      if (ref.read(appSettingProvider).closeConnections) {
+        await _core.api.closeConnections();
+      } else {
+        await _core.api.resetNetwork();
       }
     } catch (error) {
       commonPrint.log(
@@ -444,89 +388,57 @@ class ProxiesAction extends _$ProxiesAction {
     ref.read(routeTrackerProvider.notifier).markPicked();
   }
 
-  Future<bool> _resetResolverViaExternalController() async {
-    if (!externalControllerUp(
-      tunnelUp: ref.read(runningVpnOptionsProvider)?.enable == true,
-    )) {
-      return false;
-    }
-    return ref.read(externalControllerClientProvider).fetchResetResolver();
-  }
-
-  // 9090 first.
-  Future<void> _closeConnectionsAfterSelection() async {
-    final client = ref.read(externalControllerClientProvider);
-    final closed = await client.closeConnections();
-    if (closed) {
+  /// External providers follow the resident Core: the tunnel Core
+  /// while connected, else the in-app Core while it runs, else none.
+  Future<void> syncExternalProviders() async {
+    if (!system.isIOS) {
       return;
     }
-    commonPrint.log(
-      'closeConnections external controller sync failed',
-      logLevel: LogLevel.warning,
-    );
-    dialogs.showBanner(
-      currentAppLocalizations.closeConnectionsFailedTip,
-      level: BannerLevel.error,
-    );
-  }
-
-  // The extension core owns 9090, so propagate the change; with the
-  // tunnel down nothing listens, so skip the attempt.
-  Future<bool> _syncSelectionToExternalController(
-    String groupName,
-    String proxyName,
-  ) async {
-    if (ref.read(runningVpnOptionsProvider)?.enable != true) {
-      return true;
-    }
-    final client = ref.read(externalControllerClientProvider);
-    final applied = await _pushToExternalController(
-      () => client.selectProxy(groupName, proxyName),
-    );
-    if (!applied) {
+    try {
+      if (_useAppCore) {
+        ref.read(providersProvider.notifier).value = await (await _core
+                .appCoreApi)
+            .getExternalProviders();
+      } else if (ref.read(coreStatusProvider) == CoreStatus.connected) {
+        await ref.read(providersProvider.notifier).syncProviders();
+      } else if (!ref.read(appCoreRunningProvider) ||
+          ref.read(suspendProvider)) {
+        ref.read(providersProvider.notifier).value = const [];
+      }
+    } catch (error) {
       commonPrint.log(
-        'changeProxy($groupName -> $proxyName) external controller sync failed',
-        logLevel: LogLevel.warning,
+        'sync external providers failed: ${compactError(error)}',
+        logLevel: coreFailureLogLevel(error),
       );
     }
-    return applied;
   }
 
-  // 9090 first; null reads as missing on iOS, where the extension never
-  // answers XPC, and falls back to the Core elsewhere.
-  Future<ExternalProvider?> _providerFromExternalController(String name) async {
-    if (!externalControllerUp(
-      tunnelUp: ref.read(runningVpnOptionsProvider)?.enable == true,
-    )) {
-      return null;
-    }
-    final provider = await ref
-        .read(externalControllerClientProvider)
-        .fetchProvider(name);
-    if (provider != null) {
-      ref.read(routeTrackerProvider.notifier).markControllerLive();
-    }
-    return provider;
+  Future<String> dumpProviderRules(String path) async {
+    final api = _useAppCore ? await _core.appCoreApi : _core.api;
+    return api.dumpRules(path);
   }
 
-  // iOS only: the extension never answers XPC, so a provider read has
-  // no fallback when 9090 is gone.
-  Future<ExternalProvider?> _providerFallback(String name) =>
-      system.isIOS ? Future.value() : _core.getExternalProvider(name);
-
-  // REST runs the same provider Update as XPC, minus its in-flight claim
-  // and route refresh; the one-second route poll heals the route instead.
-  Future<bool> _updateProviderViaExternalController(
-    ExternalProvider provider,
-  ) async {
-    if (!externalControllerUp(
-      tunnelUp: ref.read(runningVpnOptionsProvider)?.enable == true,
-    )) {
-      return false;
+  /// A provider the in-app Core just refreshed lives under tool-home;
+  /// mirror it back so the tunnel Core reads the same file on start.
+  Future<void> _mirrorProviderToExtension(ExternalProvider? provider) async {
+    final path = provider?.path;
+    if (path == null || !path.contains('/tool-home/')) {
+      return;
     }
-    return ref
-        .read(externalControllerClientProvider)
-        .updateProvider(provider.name, isRule: provider.type == 'Rule');
+    try {
+      final source = File(path);
+      if (!await source.exists()) {
+        return;
+      }
+      final destination = File(path.replaceFirst('/tool-home/', '/'));
+      await destination.parent.create(recursive: true);
+      await source.copy(destination.path);
+    } catch (error) {
+      commonPrint.log(
+        'mirror provider ${provider?.name} failed: ${compactError(error)}',
+        logLevel: coreFailureLogLevel(error),
+      );
+    }
   }
 
   Future<void> updateProvider(
@@ -543,18 +455,17 @@ class ProxiesAction extends _$ProxiesAction {
         clashProvidersActionProvider.notifier,
       );
       final ruleSet = await clashProvidersAction.remoteProviderOf(provider);
-      if (ruleSet != null && !await clashProvidersAction.syncRemote(ruleSet)) {
-        return;
+      if (ruleSet != null) {
+        await clashProvidersAction.syncRemote(ruleSet);
       }
-      if (!await _updateProviderViaExternalController(provider)) {
-        if (!system.isIOS) {
-          await _core.updateExternalProvider(provider.name);
-        }
+      final useAppCore = _useAppCore;
+      final api = useAppCore ? await _core.appCoreApi : _core.api;
+      await api.updateProvider(provider.name);
+      final updated = await api.getExternalProvider(provider.name);
+      if (useAppCore) {
+        await _mirrorProviderToExtension(updated ?? provider);
       }
-      final refreshed =
-          await _providerFromExternalController(provider.name) ??
-          await _providerFallback(provider.name);
-      ref.read(providersProvider.notifier).setProvider(refreshed);
+      ref.read(providersProvider.notifier).setProvider(updated);
     } finally {
       if (operation != null) {
         ref
@@ -575,23 +486,14 @@ class ProxiesAction extends _$ProxiesAction {
               .start(provider.updatingKey, scope: UpdatingScope.core)
         : null;
     try {
-      if (system.isIOS) {
-        // Side load has no 9090 equivalent and the extension never
-        // answers XPC: report it instead of pretending it applied,
-        // so the file write after this call does not run.
-        throw const CoreMethodException(
-          code: 'core_unavailable',
-          message: 'Core is not connected for provider.sideLoad',
-        );
+      final useAppCore = _useAppCore;
+      final api = useAppCore ? await _core.appCoreApi : _core.api;
+      await api.sideLoadProvider(provider.name, data);
+      final updated = await api.getExternalProvider(provider.name);
+      if (useAppCore) {
+        await _mirrorProviderToExtension(updated ?? provider);
       }
-      await _core.sideLoadExternalProvider(
-        providerName: provider.name,
-        data: data,
-      );
-      final refreshed =
-          await _providerFromExternalController(provider.name) ??
-          await _providerFallback(provider.name);
-      ref.read(providersProvider.notifier).setProvider(refreshed);
+      ref.read(providersProvider.notifier).setProvider(updated);
     } finally {
       if (operation != null) {
         ref
@@ -603,11 +505,7 @@ class ProxiesAction extends _$ProxiesAction {
 
   Future<void> addToLocalProxies(String proxyName) async {
     final appLocalizations = currentAppLocalizations;
-    // iOS only: the definition read is XPC-only and the extension never
-    // answers it, so it reads as a missing proxy.
-    final definition = system.isIOS
-        ? null
-        : await _core.getProxyDefinition(proxyName);
+    final definition = await _core.api.proxyDefinition(proxyName);
     if (definition == null) {
       throw MessageException(
         appLocalizations.customIssueMissingProxies(proxyName),
@@ -636,10 +534,11 @@ class ProxiesAction extends _$ProxiesAction {
     dialogs.showBanner(appLocalizations.addedToLocalProxies(name));
   }
 
+  /// A tap on one node does not wait behind the tests already queued.
   Future<void> proxyDelayTest(Proxy proxy, [String? testUrl]) {
     return _runDelayTests([
       (proxies: [proxy], testUrl: testUrl),
-    ]);
+    ], queued: false);
   }
 
   Future<void> delayTest(List<Proxy> proxies, [String? testUrl]) async {
@@ -716,135 +615,80 @@ class ProxiesAction extends _$ProxiesAction {
     return targets;
   }
 
-  Future<void> _runDelayTests(List<_DelayTestBatch> batches) async {
+  Future<void> _runDelayTests(
+    List<_DelayTestBatch> batches, {
+    bool queued = true,
+  }) async {
+    if (_tunnelOff) {
+      ref.read(delayDataSourceProvider.notifier).value = {};
+      dialogs.showBanner(
+        currentAppLocalizations.tunnelOffTip,
+        level: BannerLevel.error,
+      );
+      return;
+    }
     final targets = _resolveDelayTestTargets(batches);
     if (targets.isEmpty) {
       return;
     }
+    final window = _delayWindow ??= _DelayWindow();
     final pending = ref.read(pendingDelayTestsProvider.notifier);
-    final job = _DelayTestJob(
-      targets.map((target) => target.key),
-      Duration(milliseconds: ref.read(appSettingProvider).delayTestTimeout),
-    );
-    _delayTestJobs.add(job);
-    // TaskPool.run starts a task synchronously while it has an idle slot.
-    job.startedOnDispatch.addAll(
-      targets.take(_delayTestPool.idleSlots).map((target) => target.key),
-    );
-    pending.apply(acquired: job.held, started: job.startedOnDispatch);
-    try {
-      await Future.wait(
-        targets.map(
-          (target) => _delayTestPool.run(() => _runDelayTest(job, target)),
-        ),
-      );
-    } finally {
-      _delayTestJobs.remove(job);
-      _flushDelayResults();
-      final abandoned = job.held.toList();
-      job.held.clear();
-      pending.apply(
-        finished: abandoned.where(job.startedOnDispatch.contains),
-        released: abandoned.where(
-          (key) => !job.startedOnDispatch.contains(key),
-        ),
-      );
+    final timeout = ref.read(appSettingProvider).delayTestTimeout;
+    final added = [
+      for (final target in targets)
+        if (!window.probes.containsKey(target.key)) target,
+    ];
+    pending.queue(added.map((target) => target.key));
+    for (final target in added) {
+      Future<void> probe() => _probeDelay(window, target, timeout);
+      final settled = queued ? window.pool.run(probe) : probe();
+      window.probes[target.key] = settled.whenComplete(() {
+        window.probes.remove(target.key);
+        if (window.cancelled.isCompleted) {
+          return;
+        }
+        pending.finish(target.key);
+        if (window.probes.isEmpty) {
+          _delayWindow = null;
+        }
+      });
     }
+    await Future.wait([
+      for (final target in targets) window.probes[target.key]!,
+    ]);
   }
 
-  Future<_ProxyChangeOutcome> _changeProxy(ChangeProxyParams params) async {
-    if (ref.read(runningVpnOptionsProvider)?.enable == true) {
-      final applied = await ref
-          .read(externalControllerClientProvider)
-          .selectProxy(params.groupName, params.proxyName);
-      if (applied) {
-        return (
-          result: const ChangeProxyResult(changed: true),
-          appliedToRoutingCore: true,
-        );
-      }
-      // 9090 did not apply it: fall back to XPC, which reaches the
-      // extension core directly.
-      if (system.isIOS) {
-        // The extension never answers XPC: report the change as not
-        // applied, so the caller retries it over 9090 instead.
-        return (
-          result: const ChangeProxyResult(changed: false),
-          appliedToRoutingCore: false,
-        );
-      }
-      final result = await _core.changeProxy(params);
-      return (result: result, appliedToRoutingCore: true);
-    }
-    // The tunnel is down, so no core is running: the selection is only
-    // recorded and applied at the next start.
-    return (
-      result: const ChangeProxyResult(changed: true),
-      appliedToRoutingCore: false,
-    );
-  }
-
-  Future<Delay> _testDelay(_DelayTestJob job, _DelayTestTarget target) async {
-    final params = TestDelayParams(
-      proxyName: target.proxyName,
-      testUrl: target.testUrl,
-      timeout: job.timeout.inMilliseconds,
-    );
-    if (ref.read(runningVpnOptionsProvider)?.enable == true) {
-      // 9090 first; when it answers nothing, the Core runs the test,
-      // except on iOS, where the extension never answers XPC.
-      final value = await ref
-          .read(externalControllerClientProvider)
-          .fetchDelay(
-            proxyName: target.proxyName,
-            testUrl: target.testUrl,
-            timeout: job.timeout.inMilliseconds,
-          );
-      if (value != null) {
-        return Delay(name: target.proxyName, url: target.testUrl, value: value);
-      }
-      // iOS only: the extension never answers XPC, so a dead controller
-      // fails the run the same way a stopped tunnel does.
-      if (system.isIOS) {
-        throw const CoreMethodException(
-          code: 'core_unavailable',
-          message: 'Core is not connected for proxy.testDelay',
-        );
-      }
-      return _core.testDelay(params);
-    }
-    // No core is running: fail the run instead of answering a stale value.
-    throw const CoreMethodException(
-      code: 'core_unavailable',
-      message: 'The tunnel is not running',
-    );
-  }
-
-  Future<void> _runDelayTest(_DelayTestJob job, _DelayTestTarget target) async {
-    if (job.cancelled) {
+  Future<void> _probeDelay(
+    _DelayWindow window,
+    _DelayTestTarget target,
+    int timeout,
+  ) async {
+    if (window.cancelled.isCompleted) {
       return;
     }
-    if (!job.startedOnDispatch.contains(target.key)) {
-      _bufferedStarts.add(target.key);
-      _scheduleDelayFlush();
-    }
+    ref.read(pendingDelayTestsProvider.notifier).start(target.key);
     try {
-      final delay = await _testDelay(job, target);
-      if (!job.cancelled) {
-        setDelay(delay);
+      final api = _useAppCore ? await _core.appCoreApi : _core.api;
+      final result = await api.testDelay(
+        target.proxyName,
+        url: target.testUrl,
+        timeout: timeout,
+        abort: window.cancelled.future,
+      );
+      if (!window.cancelled.isCompleted) {
+        ref.read(delayDataSourceProvider.notifier).setDelay(delayOf(result));
       }
     } catch (error) {
-      if (error is CoreMethodException && error.isCoreUnavailable) {
-        job.cancelled = true;
+      if (window.cancelled.isCompleted) {
+        return;
       }
       commonPrint.log(
         'Delay test failed for ${target.proxyName}: $error',
         logLevel: coreFailureLogLevel(error),
       );
-    } finally {
-      if (job.held.remove(target.key)) {
-        _bufferedFinishes.add(target.key);
-        _scheduleDelayFlush();
+      if (error is CoreNotRunningException ||
+          (error is CoreMethodException && error.isCoreUnavailable)) {
+        cancelDelayTests();
       }
     }
   }
