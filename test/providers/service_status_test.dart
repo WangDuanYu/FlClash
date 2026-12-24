@@ -81,7 +81,7 @@ void main() {
         ['youtube'],
         ['claude'],
       ]);
-      expect(sweeps.first.proxy, isEmpty);
+      expect(sweeps.first.proxy, routedOutbound);
       expect(sweeps.first.timeout, probeTimeoutDuration.inMilliseconds);
       final state = stateOf(scope);
       expect(state.entryOf(ServiceTarget.youtube).phase, ProbePhase.fresh);

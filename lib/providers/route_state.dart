@@ -8,16 +8,60 @@ import 'package:flutter/foundation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import 'app.dart';
+import 'config.dart';
 import 'core.dart';
 import 'state.dart';
 
 part 'generated/route_state.g.dart';
 
 /// Probes follow the tunnel Core, else the in-app Core on iOS.
-bool usesAppCore(Ref ref) =>
+/// Widget callers hold a WidgetRef, not a Ref, so they pass values.
+bool usesAppCoreValues({
+  required bool tunnelConnected,
+  required bool appCoreRunning,
+  required bool suspended,
+}) => system.isIOS && !tunnelConnected && appCoreRunning && !suspended;
+
+bool usesAppCore(Ref ref) => usesAppCoreValues(
+  tunnelConnected: ref.read(coreStatusProvider) == CoreStatus.connected,
+  appCoreRunning: ref.read(appCoreRunningProvider),
+  suspended: ref.read(suspendProvider),
+);
+
+/// Where a status/service probe answer comes from.
+enum ProbeSource { tunnel, appCore, direct }
+
+ProbeSource probeSourceValues({
+  required bool isIOS,
+  required CoreStatus coreStatus,
+  required bool runIntent,
+  required bool vpnMode,
+  required bool appCoreRunning,
+  required bool suspended,
+}) {
+  if (coreStatus == CoreStatus.connected) {
+    return ProbeSource.tunnel;
+  }
+  if (isIOS && runIntent && !vpnMode && appCoreRunning && !suspended) {
+    return ProbeSource.appCore;
+  }
+  return ProbeSource.direct;
+}
+
+ProbeSource probeSourceOf(Ref ref) => probeSourceValues(
+  isIOS: system.isIOS,
+  coreStatus: ref.read(coreStatusProvider),
+  runIntent: ref.read(iosRunIntentProvider),
+  vpnMode: ref.read(vpnSettingProvider).enable,
+  appCoreRunning: ref.read(appCoreRunningProvider),
+  suspended: ref.read(suspendProvider),
+);
+
+bool probeTunnelEstablishing(Ref ref) =>
     system.isIOS &&
-    ref.read(coreStatusProvider) != CoreStatus.connected &&
-    ref.read(appCoreRunningProvider) &&
+    ref.read(coreStatusProvider) == CoreStatus.connecting &&
+    ref.read(iosRunIntentProvider) &&
+    ref.read(vpnSettingProvider).enable &&
     !ref.read(suspendProvider);
 
 /// What a probe answer is judged against. Nothing is fresh until the Core's

@@ -129,6 +129,55 @@ void main() {
     expect(container.read(_probeProvider).entries, isEmpty);
   });
 
+  test('a route move keeps the old answer while re-probing', () async {
+    final container = build();
+    final probe = container.read(_probeProvider.notifier);
+    probe.watch('a');
+    await pumpEventQueue();
+    probe.answer({'a': _ok()});
+    await pumpEventQueue();
+
+    trackerOf(container).bumpHostEpoch();
+    await pumpEventQueue();
+
+    final entry = container.read(_probeProvider).entryOf('a');
+    expect(entry.phase, ProbePhase.probing);
+    expect(entry.value, 'ok');
+  });
+
+  testWidgets('connecting keeps the answer, connected loads once', (
+    tester,
+  ) async {
+    final container = build();
+    final probe = container.read(_probeProvider.notifier);
+    probe.watch('a');
+    await tester.pump();
+    probe.answer({'a': _ok()});
+    await tester.pump();
+
+    container.read(coreStatusProvider.notifier).value =
+        CoreStatus.connecting;
+    await tester.pump(const Duration(seconds: 1));
+    expect(probe.calls, ['a']);
+    expect(container.read(_probeProvider).entryOf('a').value, 'ok');
+
+    container.read(coreStatusProvider.notifier).value =
+        CoreStatus.connected;
+    await tester.pump();
+    expect(container.read(_probeProvider).isLoading('a'), isTrue);
+    expect(container.read(_probeProvider).entryOf('a').value, isNull);
+
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(probe.calls, ['a', 'a']);
+    probe.answer({'a': _ok()});
+    await tester.pump();
+    expect(container.read(_probeProvider).entryOf('a').value, 'ok');
+
+    trackerOf(container).bumpHostEpoch();
+    await tester.pump();
+    expect(container.read(_probeProvider).entryOf('a').value, 'ok');
+  });
+
   test('a new route version asks every watched target again', () async {
     final container = build();
     final probe = container.read(_probeProvider.notifier);
@@ -336,7 +385,7 @@ void main() {
         moveRoute(container, version);
         await tester.pump();
         expect(probe.calls, ['a']);
-        expect(container.read(_probeProvider).entryOf('a').value, isNull);
+        expect(container.read(_probeProvider).entryOf('a').value, 'ok');
         await tester.pump(const Duration(milliseconds: 100));
       }
 

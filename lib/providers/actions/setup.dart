@@ -108,6 +108,15 @@ class SetupAction extends _$SetupAction
         _runs.isCurrent(run) &&
         (!run.running || ref.read(suspendProvider) == suspended);
     if (run.running && suspended && !policy) return;
+    // iOS proxy-only mode: a run never raises the tunnel, whoever
+    // asks for it (auto-run, a core restart); the resident in-app
+    // Core is the whole run. Confirming nothing keeps isStart off.
+    if (run.running &&
+        system.isIOS &&
+        !ref.read(vpnSettingProvider).enable) {
+      _confirm(null, show: wanted());
+      return;
+    }
     Future<void> deliver() => _runs.listener.run(() async {
       if (!wanted()) return;
       final listen = run.running && !suspended;
@@ -176,7 +185,11 @@ class SetupAction extends _$SetupAction
 
   Future<void> _restoreStatus() async {
     final previous = _runs.latest;
-    final autoRun = ref.read(appSettingProvider).autoRun;
+    // iOS: launching the app only brings back the resident in-app
+    // Core; auto-run must not establish the tunnel, which the play
+    // button, an external switch, or on-demand rules own. A tunnel
+    // already up is still adopted through the restore snapshot.
+    final autoRun = !system.isIOS && ref.read(appSettingProvider).autoRun;
     final (revision, snapshot) =
         _android?.restore(autoRun) ?? (null, restoreService(autoRun));
     final original = RunRequest(revision: revision);
@@ -251,7 +264,7 @@ class SetupAction extends _$SetupAction
     return true;
   });
 
-  /// iOS play button: the in-app Core only, never the tunnel.
+  /// The resident iOS in-app Core, never the tunnel extension.
   Future<void> setAppCoreRunning(bool running) async {
     if (!running) {
       await _core.stopAppCore();

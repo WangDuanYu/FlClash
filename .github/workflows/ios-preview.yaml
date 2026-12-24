@@ -35,7 +35,7 @@ jobs:
       (startsWith(github.ref, 'refs/tags/ios-preview-build-') ||
       startsWith(github.ref, 'refs/tags/ios-release-build-')))
     # macos-26 ships Xcode 26.x, matching Codemagic's xcode 26.3 line.
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -70,6 +70,12 @@ jobs:
           git -C concord apply ../ios/patches/concord-ios-loopback.patch
           # One persistent MITM CA named FlClash CA.
           git -C concord apply ../ios/patches/concord-ios-mitm-ca.patch
+          # Geo databases shared by both Cores from the Core home.
+          git -C concord apply ../ios/patches/concord-ios-shared-geo.patch
+          # iOS resident memory is the physical footprint, not 0.
+          git -C concord apply ../ios/patches/concord-ios-memory.patch
+          # Dart session ABI rooted in the static library for FFI.
+          git -C concord apply ../ios/patches/concord-ios-ffi-exports.patch
 
       - name: Select Xcode 26
         run: |
@@ -256,6 +262,9 @@ jobs:
             grep -i -E "error:" build-ios.log | head -20 | while IFS= read -r line; do
               echo "::error::${line:0:900}"
             done
+            grep -E "^ld:|Undefined|duplicate|not found|building for|architecture" build-ios.log | head -40 | while IFS= read -r line; do
+              echo "::error::LINK ${line:0:900}"
+            done
             L=$(grep -n "PhaseScriptExecution failed" build-ios.log | head -1 | cut -d: -f1)
             if [ -n "$L" ]; then
               sed -n "$((L>200?L-200:1)),${L}p" build-ios.log
@@ -312,7 +321,7 @@ jobs:
       - name: Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
-          # Tag triggers set GITHUB_REF_NAME to the tag name; pin the
-          # branch so the publish script always targets the preview.
-          CM_BRANCH: release-preview
+          # No CM_BRANCH pin: publish_codemagic.sh derives the channel
+          # from GITHUB_REF_NAME (main / ios-release-build-* = formal,
+          # release-preview / ios-preview-build-* = preview).
         run: bash .github/publish_codemagic.sh

@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/core/api/channels/unix_socket_channel.dart';
+import 'package:fl_clash/core/api/channels/ffi_channel.dart';
 import 'package:fl_clash/core/api/core_client.dart';
 import 'package:fl_clash/core/api/rpc_core_api.dart';
 import 'package:fl_clash/core/core.dart';
@@ -90,22 +90,22 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
   }
 
   static CoreApi? _toolApi;
+  static FfiFrameChannel? _toolChannel;
   static Future<void>? _toolInit;
 
-  /// iOS tool Core for validation/conversion with the VPN off;
-  /// elsewhere the main session. Never applies a config.
+  /// The resident in-app Core on iOS, in this process: sessions are
+  /// FFI calls into the statically linked library, no socket dial or
+  /// token handshake. Elsewhere the main session.
   Future<CoreApi> get _tool async {
     if (!system.isIOS) {
       return api;
     }
-    final tool = _toolApi ??= RpcCoreApi(
-      CoreClient(
-        UnixSocketFrameChannel(socketMethod: 'toolCoreSocket'),
-        connectTimeout: const Duration(seconds: 30),
-      ),
+    final channel = _toolChannel ??= FfiFrameChannel(
+      library: NativeConcordLibrary.process,
     );
+    final tool = _toolApi ??= RpcCoreApi(CoreClient(channel));
     try {
-      await (_toolInit ??= _initTool(tool));
+      await (_toolInit ??= _initTool(tool, channel));
     } catch (_) {
       _toolInit = null;
       rethrow;
@@ -113,8 +113,29 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     return tool;
   }
 
+  static ({String coreHome, String privateHome, String toolHome})?
+  _toolHomes;
+  static DateTime? _toolHomesAt;
+
+  /// The mirror sync walks whole trees; init and the start right
+  /// after it share one pass instead of paying it twice per launch.
   Future<({String coreHome, String privateHome, String toolHome})>
   _prepareToolHome() async {
+    final cached = _toolHomes;
+    final at = _toolHomesAt;
+    if (cached != null &&
+        at != null &&
+        DateTime.now().difference(at) < const Duration(seconds: 15)) {
+      return cached;
+    }
+    final homes = await _syncToolHome();
+    _toolHomes = homes;
+    _toolHomesAt = DateTime.now();
+    return homes;
+  }
+
+  Future<({String coreHome, String privateHome, String toolHome})>
+  _syncToolHome() async {
     await prepareHome();
     final coreHome = await appPath.coreHomeDirPath;
     final privateHome = await appPath.homeDirPath;
@@ -122,7 +143,12 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     final toolHome = Directory(join(coreHome, 'tool-home'));
     await toolHome.create(recursive: true);
     try {
-      await syncIOSCoreFiles(home: Directory(coreHome), coreHome: toolHome);
+      await _adoptToolGeoHome(coreHome, toolHome.path);
+      await syncIOSCoreFiles(
+        home: Directory(coreHome),
+        coreHome: toolHome,
+        includeGeo: false,
+      );
       await _syncToolProviders(
         Directory(join(coreHome, providersDirectoryName)),
         Directory(join(toolHome.path, providersDirectoryName)),
@@ -163,13 +189,24 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     }
   }
 
-  Future<void> _initTool(CoreApi tool) async {
+  Future<void> _initTool(CoreApi tool, FfiFrameChannel channel) async {
+    // The native side starts the Core at launch; this only waits for
+    // that, then the session opens in-process with no dial.
+    final started = await const MethodChannel(
+      '$packageName/service',
+    ).invokeMethod<bool>('toolCoreStart');
+    if (started != true) {
+      throw StateError('The in-app Core did not start');
+    }
+    channel.connect();
     final homes = await _prepareToolHome();
     final status = await tool.engineStatus();
     if (status.state != EngineState.created) {
       return;
     }
-    await tool.init(home: homes.toolHome);
+    // Geo databases are the one copy in the shared Core home, read and
+    // refreshed by both Cores; everything else stays in tool-home.
+    await tool.init(home: homes.toolHome, geoDir: homes.coreHome);
   }
 
   @visibleForTesting
@@ -380,7 +417,7 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     }
   }
 
-  /// The in-app Core the status card's play button drives on iOS:
+  /// The resident in-app Core on iOS:
   /// applies the current profile to the tool Core and opens its
   /// listeners, without touching the tunnel extension.
   Future<ConfigCounts?> startAppCore({
@@ -433,7 +470,7 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
   }
 
   /// The in-app Core session, for the proxies page while the tunnel
-  /// is off; only call once the play button has it running.
+  /// is off; only call once it is running.
   Future<CoreApi> get appCoreApi => _tool;
 
   Future<void> stopAppCore() async {
@@ -449,30 +486,23 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     await _copyMitmHome(join(coreHome, 'tool-home'), coreHome);
   }
 
-  /// Geo files the in-app Core refreshed live in tool-home; mirror
-  /// them back so the tunnel Core and the resources page read the
-  /// same files.
-  Future<void> syncAppCoreGeoHome() async {
-    if (!system.isIOS) {
-      return;
-    }
-    final coreHome = await appPath.coreHomeDirPath;
-    final privateHome = await appPath.homeDirPath;
+  /// Geo databases are one shared copy in the Core home. A copy an
+  /// older build left in tool-home only survives migration when it is
+  /// newer than the shared one, then the stale copy goes.
+  Future<void> _adoptToolGeoHome(String coreHome, String toolHome) async {
     for (final name in const [MMDB, ASN, GEOSITE]) {
-      final source = File(join(coreHome, 'tool-home', name));
-      if (!await source.exists()) {
+      final stale = File(join(toolHome, name));
+      if (!await stale.exists()) {
         continue;
       }
-      for (final home in [coreHome, privateHome]) {
-        final destination = File(join(home, name));
-        if (!await destination.exists() ||
-            (await source.stat()).modified.isAfter(
-              (await destination.stat()).modified,
-            )) {
-          await destination.parent.create(recursive: true);
-          await source.copy(destination.path);
-        }
+      final shared = File(join(coreHome, name));
+      if (!await shared.exists() ||
+          (await stale.stat()).modified.isAfter(
+            (await shared.stat()).modified,
+          )) {
+        await stale.copy(shared.path);
       }
+      await stale.delete();
     }
   }
 
@@ -499,20 +529,6 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     await (await _tool).patchConfig(ConfigPatch(mode: mode));
   }
 
-  /// Tool Core memory, or null while it has never started: reading
-  /// it must not start the Core just to fill the memory card.
-  Future<CoreMemoryStats?> appCoreMemoryStats() async {
-    final tool = _toolApi;
-    if (!system.isIOS || tool == null || _toolInit == null) {
-      return null;
-    }
-    try {
-      await _toolInit;
-      return await tool.getMemoryStats(view: StatsView.summary);
-    } catch (_) {
-      return null;
-    }
-  }
 
   Future<Map<int, String>> validateProxies(
     List<Map<String, dynamic>> proxies,

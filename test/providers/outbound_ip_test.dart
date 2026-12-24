@@ -193,7 +193,7 @@ void main() {
       await tester.pump();
       probe.watch(routedOutbound);
       await settle(tester);
-      expect(asks.map((ask) => ask.proxy), ['HK-01', '']);
+      expect(asks.map((ask) => ask.proxy), ['HK-01', routedOutbound]);
       slow.complete(at('2.2.2.2', route: 'token'));
       await settle(tester);
 
@@ -224,8 +224,8 @@ void main() {
       await settle(tester);
 
       expect(asks.map((ask) => (ask.proxy, ask.reuse)), [
-        ('', null),
-        ('', 'token'),
+        (routedOutbound, null),
+        (routedOutbound, 'token'),
         ('HK-01', null),
       ]);
       final state = container.read(outboundIpProbeProvider);
@@ -249,7 +249,7 @@ void main() {
       await settle(tester);
       probe.watch(routedOutbound);
       await settle(tester);
-      expect(asks.map((ask) => ask.proxy), ['HK-01', '']);
+      expect(asks.map((ask) => ask.proxy), ['HK-01', routedOutbound]);
 
       await move(tester, 2);
 
@@ -267,7 +267,7 @@ void main() {
       container.read(outboundIpProbeProvider.notifier).watch(routedOutbound);
 
       final params = await asked();
-      expect(params.proxy, isEmpty);
+      expect(params.proxy, routedOutbound);
       expect(params.urls, ipInfoSources.keys.toList());
       final entry = container
           .read(outboundIpProbeProvider)

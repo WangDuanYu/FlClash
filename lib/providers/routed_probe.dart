@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:riverpod/riverpod.dart';
 
 import 'app.dart';
+import 'config.dart';
 import 'route_state.dart';
 import 'state.dart';
 
@@ -105,6 +106,10 @@ mixin RoutedProbe<K, V>
   final Map<K, int> _launchPicks = {};
   bool _scheduled = false;
   Timer? _settle;
+  Timer? _sourceRefresh;
+  int _sourceGeneration = 0;
+  ProbeSource? _source;
+  final Map<K, int> _launchGenerations = {};
   RouteState _route = const RouteState();
 
   /// May also answer targets it was not asked for; a fresh one of those is
@@ -132,6 +137,8 @@ mixin RoutedProbe<K, V>
     ref.onDispose(() {
       _settle?.cancel();
       _settle = null;
+      _sourceRefresh?.cancel();
+      _sourceRefresh = null;
       for (final timer in [..._cooling.values, ..._retries.values]) {
         timer.cancel();
       }
@@ -140,12 +147,51 @@ mixin RoutedProbe<K, V>
     });
     _route = ref.read(routeTrackerProvider);
     ref.listen(routeTrackerProvider, _onRoute);
-    // Either iOS Core coming or going swaps the answers' source, and
-    // nothing else re-asks the watched targets then.
+    // Only a source swap re-asks: connecting still answers from the
+    // in-app Core, so clearing then would load twice per switch.
+    _source = probeSourceOf(ref);
     void refreshWatched() {
-      for (final target in _watchers.keys.toList()) {
-        _mark(target, _Ask.refresh);
+      if (probeTunnelEstablishing(ref)) {
+        return;
       }
+      final source = probeSourceOf(ref);
+      if (source == _source) {
+        return;
+      }
+      _source = source;
+      final generation = ++_sourceGeneration;
+      // Loading at the switch; the ask waits and merges below.
+      final entries = Map<K, ProbeEntry<V>>.of(state.entries);
+      var changed = false;
+      for (final target in _watchers.keys) {
+        _inFlight.remove(target);
+        _forgetFailures(target);
+        final old = entries[target];
+        if (old?.phase != ProbePhase.probing || old?.value != null) {
+          entries[target] = ProbeEntry(
+            phase: ProbePhase.probing,
+            kept: old?.kept,
+          );
+          changed = true;
+        }
+      }
+      if (changed) {
+        state = RoutedProbeState(entries);
+      }
+      _sourceRefresh?.cancel();
+      _sourceRefresh = Timer(const Duration(milliseconds: 800), () {
+        _sourceRefresh = null;
+        if (!ref.mounted) {
+          return;
+        }
+        for (final target in _watchers.keys.toList()) {
+          if (!_due.containsKey(target) &&
+              !_inFlight.containsKey(target) &&
+              (_launchGenerations[target] ?? -1) < generation) {
+            _mark(target, _Ask.refresh);
+          }
+        }
+      });
     }
 
     ref.listen(coreStatusProvider, (previous, next) {
@@ -160,6 +206,19 @@ mixin RoutedProbe<K, V>
         }
       });
       ref.listen(suspendProvider, (previous, next) {
+        if (previous != next) {
+          refreshWatched();
+        }
+      });
+      ref.listen(iosRunIntentProvider, (previous, next) {
+        if (previous != next) {
+          refreshWatched();
+        }
+      });
+      ref.listen(vpnSettingProvider.select((state) => state.enable), (
+        previous,
+        next,
+      ) {
         if (previous != next) {
           refreshWatched();
         }
@@ -210,6 +269,7 @@ mixin RoutedProbe<K, V>
     _watchers.remove(target);
     _failures.remove(target);
     _launchPicks.remove(target);
+    _launchGenerations.remove(target);
     final retry = _retries.remove(target);
     retry?.cancel();
     final due = _due[target];
@@ -273,8 +333,8 @@ mixin RoutedProbe<K, V>
 
   void _launch() {
     _scheduled = false;
-    // A dead route still probes on iOS: the in-app Core answers, or
-    // with neither Core running the probe answers directly in Dart.
+    // A dead route still probes on iOS: the in-app Core answers a
+    // proxy-only run, otherwise the probe answers directly in Dart.
     final canAnswerDirect = system.isIOS && !_route.live;
     if (!ref.mounted ||
         !ref.read(appVisibleProvider) ||
@@ -308,7 +368,9 @@ mixin RoutedProbe<K, V>
         entries[target] = ProbeEntry(
           phase: ProbePhase.probing,
           value: due.keepsValue ? entry?.value : null,
-          kept: due == _Ask.move ? entry?.kept : null,
+          kept: due == _Ask.move || due == _Ask.reset
+              ? entry?.kept
+              : null,
         );
       } else if (entry?.kept != null) {
         entries[target] = ProbeEntry(
@@ -328,6 +390,7 @@ mixin RoutedProbe<K, V>
     final run = ++_runs;
     for (final target in targets) {
       _inFlight[target] = run;
+      _launchGenerations[target] = _sourceGeneration;
     }
     for (final target in cooled) {
       _cool(target);
@@ -549,11 +612,19 @@ mixin RoutedProbe<K, V>
   }
 
   /// Nothing made before a move stands, so the question waits for the
-  /// route to settle and then overtakes any probe still out.
+  /// route to settle and then overtakes any probe still out. The old
+  /// answer stays on screen meanwhile: a source swap already cleared
+  /// it once, and clearing again per route move flashes the skeleton
+  /// between two answers to the same switch.
   void _invalidate(K target, Map<K, ProbeEntry<V>> entries) {
     _forgetFailures(target);
     if (_watchers.containsKey(target)) {
-      entries[target] = ProbeEntry(phase: ProbePhase.probing);
+      final old = entries[target];
+      entries[target] = ProbeEntry(
+        phase: ProbePhase.probing,
+        value: old?.value,
+        kept: old?.kept,
+      );
       _queue(target, _Ask.reset);
       _settle ??= Timer(moveSettleDuration, _settled);
     } else {
@@ -567,6 +638,7 @@ mixin RoutedProbe<K, V>
     if (_watchers.containsKey(target)) {
       entries[target] = ProbeEntry(
         phase: ProbePhase.probing,
+        value: entries[target]?.value,
         kept: entries[target]?.kept,
       );
       _queue(target, _Ask.move);
@@ -590,8 +662,8 @@ enum _Ask {
   watch(throttled: true),
   recheck(throttled: true, keepsEntry: true),
   confirm(keepsEntry: true),
-  move(throttled: true, settles: true),
-  reset(settles: true, overtakes: true),
+  move(throttled: true, settles: true, keepsValue: true),
+  reset(settles: true, overtakes: true, keepsValue: true),
   pick(overtakes: true, keepsValue: true),
   refresh(keepsValue: true);
 
