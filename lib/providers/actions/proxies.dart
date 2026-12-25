@@ -55,10 +55,6 @@ class ProxiesAction extends _$ProxiesAction {
       syncGroupsFeed();
       unawaited(syncExternalProviders());
     });
-    ref.listen(suspendProvider, (_, _) {
-      syncGroupsFeed();
-      unawaited(syncExternalProviders());
-    });
   }
 
   void cancelDelayTests() {
@@ -75,8 +71,7 @@ class ProxiesAction extends _$ProxiesAction {
   bool get _useAppCore =>
       system.isIOS &&
       ref.read(coreStatusProvider) != CoreStatus.connected &&
-      ref.read(appCoreRunningProvider) &&
-      !ref.read(suspendProvider);
+      ref.read(appCoreRunningProvider);
 
   void openGroupsFeed() {
     ref.read(proxyWorkerProvider).onFailed = _recoverGroupsFeed;
@@ -400,12 +395,35 @@ class ProxiesAction extends _$ProxiesAction {
     ref.read(routeTrackerProvider.notifier).markPicked();
   }
 
+  Future<void>? _syncProvidersFlight;
+  var _syncProvidersAgain = false;
+
   /// External providers follow the resident Core: the tunnel Core
   /// while connected, else the in-app Core while it runs, else none.
-  Future<void> syncExternalProviders() async {
+  /// One pull at a time; a switch mid-pull queues the final source's.
+  Future<void> syncExternalProviders() {
     if (!system.isIOS) {
-      return;
+      return Future.value();
     }
+    final flight = _syncProvidersFlight;
+    if (flight != null) {
+      _syncProvidersAgain = true;
+      return flight;
+    }
+    return _syncProvidersFlight = () async {
+      try {
+        do {
+          _syncProvidersAgain = false;
+          await _syncExternalProvidersOnce();
+        } while (_syncProvidersAgain);
+      } finally {
+        _syncProvidersFlight = null;
+        _syncProvidersAgain = false;
+      }
+    }();
+  }
+
+  Future<void> _syncExternalProvidersOnce() async {
     try {
       if (_useAppCore) {
         ref.read(providersProvider.notifier).value = await (await _core
@@ -413,8 +431,7 @@ class ProxiesAction extends _$ProxiesAction {
             .getExternalProviders();
       } else if (ref.read(coreStatusProvider) == CoreStatus.connected) {
         await ref.read(providersProvider.notifier).syncProviders();
-      } else if (!ref.read(appCoreRunningProvider) ||
-          ref.read(suspendProvider)) {
+      } else if (!ref.read(appCoreRunningProvider)) {
         ref.read(providersProvider.notifier).value = const [];
       }
     } catch (error) {
@@ -472,7 +489,15 @@ class ProxiesAction extends _$ProxiesAction {
       }
       final useAppCore = _useAppCore;
       final api = useAppCore ? await _core.appCoreApi : _core.api;
-      await api.updateProvider(provider.name);
+      try {
+        await api.updateProvider(provider.name);
+      } catch (error) {
+        if (!'$error'.contains('session closed')) {
+          rethrow;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        await api.updateProvider(provider.name);
+      }
       final updated = await api.getExternalProvider(provider.name);
       if (useAppCore) {
         await _mirrorProviderToExtension(updated ?? provider);

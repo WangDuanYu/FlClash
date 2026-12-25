@@ -5597,7 +5597,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get onDemandIosDesc =>
-      'On an excluded Wi-Fi network the system disconnects the VPN automatically and reconnects on other networks. A manual stop pauses the on-demand rules until the next manual start.';
+      'On an excluded Wi-Fi network the system disconnects the VPN automatically and reconnects on other networks. A manual stop pauses automatic connection until the next manual start; domain rules can still start the VPN.';
 
   @override
   String get loopbackDevice => 'Local install loopback 10.7.0.1';
@@ -5649,7 +5649,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get onDemandInterfaceRulesDesc =>
-      'Excluded Wi-Fi networks take precedence over interface rules, which take precedence over domain rules. A manual stop pauses these rules too, until the next manual start or rule edit.';
+      'Excluded Wi-Fi networks take precedence over interface rules, which take precedence over domain rules. A manual stop pauses automatic connection too, until the next manual start or rule edit; domain rules can still start the VPN.';
 
   @override
   String get onDemandDomainRules => 'Domain rules';
@@ -5671,7 +5671,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get onDemandDomainRulesDesc =>
-      'The system evaluates these domains when an app connects to them and decides whether to start the VPN. This is not a routing rule and does not change where traffic goes once connected. Connect if needed only tries when the domain cannot be resolved on the current network; never connect keeps that domain from starting the VPN. With domain rules set, networks no interface rule claims are evaluated per domain instead of connecting unconditionally.';
+      'The system evaluates these domains when an app connects to them and decides whether to start the VPN. This is not a routing rule and does not change where traffic goes once connected. Connect if needed only tries when the domain cannot be reached directly on the current network; never connect keeps that domain from starting the VPN. With domain rules set, networks no interface rule claims are evaluated per domain instead of connecting unconditionally.';
 
   @override
   String get dnsMatchDomains => 'DNS match domains';

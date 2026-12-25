@@ -19,13 +19,11 @@ part 'generated/route_state.g.dart';
 bool usesAppCoreValues({
   required bool tunnelConnected,
   required bool appCoreRunning,
-  required bool suspended,
-}) => system.isIOS && !tunnelConnected && appCoreRunning && !suspended;
+}) => system.isIOS && !tunnelConnected && appCoreRunning;
 
 bool usesAppCore(Ref ref) => usesAppCoreValues(
   tunnelConnected: ref.read(coreStatusProvider) == CoreStatus.connected,
   appCoreRunning: ref.read(appCoreRunningProvider),
-  suspended: ref.read(suspendProvider),
 );
 
 /// Where a status/service probe answer comes from.
@@ -37,12 +35,11 @@ ProbeSource probeSourceValues({
   required bool runIntent,
   required bool vpnMode,
   required bool appCoreRunning,
-  required bool suspended,
 }) {
   if (coreStatus == CoreStatus.connected) {
     return ProbeSource.tunnel;
   }
-  if (isIOS && runIntent && !vpnMode && appCoreRunning && !suspended) {
+  if (isIOS && runIntent && !vpnMode && appCoreRunning) {
     return ProbeSource.appCore;
   }
   return ProbeSource.direct;
@@ -54,15 +51,17 @@ ProbeSource probeSourceOf(Ref ref) => probeSourceValues(
   runIntent: ref.read(iosRunIntentProvider),
   vpnMode: ref.read(vpnSettingProvider).enable,
   appCoreRunning: ref.read(appCoreRunningProvider),
-  suspended: ref.read(suspendProvider),
 );
 
-bool probeTunnelEstablishing(Ref ref) =>
+bool probeTunnelWanted(Ref ref) =>
     system.isIOS &&
-    ref.read(coreStatusProvider) == CoreStatus.connecting &&
     ref.read(iosRunIntentProvider) &&
     ref.read(vpnSettingProvider).enable &&
     !ref.read(suspendProvider);
+
+bool probeTunnelEstablishing(Ref ref) =>
+    probeTunnelWanted(ref) &&
+    ref.read(coreStatusProvider) == CoreStatus.connecting;
 
 /// What a probe answer is judged against. Nothing is fresh until the Core's
 /// counters have been read, otherwise every answer would fail the epoch
@@ -220,7 +219,6 @@ class RouteTracker extends _$RouteTracker {
     });
     if (system.isIOS) {
       ref.listen(appCoreRunningProvider, (_, _) => _syncSource());
-      ref.listen(suspendProvider, (_, _) => _syncSource());
     }
     return RouteState(proxied: developerBuild && _hostProxied);
   }

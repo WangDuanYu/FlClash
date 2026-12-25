@@ -65,6 +65,10 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
   // NE reports intermediate `disconnected`, on-demand can retry.
   private var startGraceDeadline: Date?
   private var startGraceSerial = 0
+  // First start after a fresh install can drop pre-connect.
+  private var startSawConnecting = false
+  private var startAutoRetries = 0
+  private var startRetrySerial = 0
   private var pendingStartFailure: (revision: Int?, message: String)?
   private var stopRequested = false
   private var pendingVpnOptions: [String: Any]?
@@ -679,7 +683,22 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
         result(true)
         return
       }
-      if !userEdited, !tunnelIsActive {
+      let savedEvaluateNeedsProbe =
+        manager.map(savedEvaluateNeedsProbe) ?? false
+      let suspendedNeedsRefresh =
+        onDemandSuspended
+        && (manager.map(TunnelControl.hasConnectRule) ?? false
+          || (!domainRules.isEmpty
+            && !(manager.map(TunnelControl.hasEvaluateRule) ?? false))
+          || (!domainRules.isEmpty
+            && manager?.isOnDemandEnabled != true))
+      let alreadyArmed =
+        manager?.isEnabled == true
+        && onDemandHasRules
+        && ((manager?.isOnDemandEnabled == true
+          && savedEvaluateNeedsProbe)
+          || suspendedNeedsRefresh)
+      if !userEdited, !tunnelIsActive, !alreadyArmed {
         // Startup sync must not save (and thereby enable) the
         // configuration while another VPN is active; the desired
         // rules apply on the next manual start.
@@ -1405,9 +1424,7 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
 
 
   private func disarmSuspendedOnDemandIfNeeded() {
-    guard onDemandSuspended, let manager,
-      manager.isOnDemandEnabled || manager.onDemandRules != nil
-    else {
+    guard onDemandSuspended, let manager else {
       return
     }
     switch manager.connection.status {
@@ -1416,9 +1433,30 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
     default:
       return
     }
-    manager.isOnDemandEnabled = false
-    manager.onDemandRules = nil
-    manager.isEnabled = false
+    let desired = desiredOnDemand ?? TunnelControl.desiredOnDemand
+    let domainWanted =
+      desired?.hasRules == true
+      && desired?.domainRules.isEmpty == false
+    let needsRewrite =
+      TunnelControl.hasConnectRule(manager)
+      || savedEvaluateNeedsProbe(manager)
+      || (domainWanted && !TunnelControl.hasEvaluateRule(manager))
+      || (domainWanted && !manager.isOnDemandEnabled)
+    guard needsRewrite else {
+      return
+    }
+    if let desired {
+      TunnelControl.applyOnDemand(to: manager, setting: desired)
+    } else {
+      let kept = (manager.onDemandRules ?? []).filter {
+        !($0 is NEOnDemandRuleConnect)
+      }
+      manager.onDemandRules = kept.isEmpty ? nil : kept
+      manager.isOnDemandEnabled = !kept.isEmpty
+    }
+    // Keep isEnabled as loaded: disabling deselects this VPN in
+    // system Settings, so the Control Center switch then targets
+    // another configuration and cannot start this tunnel again.
     manager.saveToPreferences { [weak self] error in
       DispatchQueue.main.async {
         guard let self else {
@@ -1426,7 +1464,7 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
         }
         if let error {
           self.logger.error(
-            "disarming suspended on-demand failed: \(error.localizedDescription, privacy: .public)"
+            "suspending on-demand failed: \(error.localizedDescription, privacy: .public)"
           )
           return
         }
@@ -1435,6 +1473,35 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
         }
       }
     }
+  }
+
+  private func savedEvaluateNeedsProbe(
+    _ manager: NETunnelProviderManager
+  ) -> Bool {
+    guard let rules = manager.onDemandRules else {
+      return false
+    }
+    for rule in rules {
+      guard
+        let evaluate = rule as? NEOnDemandRuleEvaluateConnection,
+        let connectionRules = evaluate.connectionRules
+      else {
+        continue
+      }
+      for connectionRule in connectionRules {
+        guard
+          connectionRule.action == .connectIfNeeded,
+          connectionRule.probeURL == nil
+        else {
+          continue
+        }
+        let domains: [String] = connectionRule.matchDomains
+        for domain in domains where !domain.contains("*") {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   private static func isRetryablePreferenceError(_ error: Error) -> Bool {
@@ -1542,16 +1609,31 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
     startInFlight = false
     manager = nil
     managerLoaded = false
-    loadManager { _ in
-      retry(staleRetry + 1)
+    // Just-created configurations stay invalid briefly.
+    let delay = 0.6 * Double(1 << staleRetry)
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self else {
+        return
+      }
+      self.loadManager { _ in
+        retry(staleRetry + 1)
+      }
     }
   }
 
   private func startTunnel(
     revision: Int?,
     retry: Int = 0,
-    staleRetry: Int = 0
+    staleRetry: Int = 0,
+    autoRetry: Int = 0
   ) {
+    if retry == 0, staleRetry == 0 {
+      startAutoRetries = autoRetry
+      startSawConnecting = false
+      if autoRetry == 0 {
+        startRetrySerial += 1
+      }
+    }
     owner = revision ?? owner
     wanted = true
     paused = false
@@ -1583,7 +1665,8 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
     if manager?.connection.status == .disconnecting, retry < 10 {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
         self?.startTunnel(
-          revision: revision, retry: retry + 1, staleRetry: staleRetry
+          revision: revision, retry: retry + 1, staleRetry: staleRetry,
+          autoRetry: self?.startAutoRetries ?? 0
         )
       }
       return
@@ -1594,7 +1677,10 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
       enable: true,
       staleRetry: staleRetry,
       retry: { [weak self] next in
-        self?.startTunnel(revision: revision, staleRetry: next)
+        self?.startTunnel(
+          revision: revision, staleRetry: next,
+          autoRetry: self?.startAutoRetries ?? 0
+        )
       },
       abandon: { [weak self] error in
         self?.startInFlight = false
@@ -1629,7 +1715,10 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
           staleRetry: staleRetry,
           error: error,
           retry: { [weak self] next in
-            self?.startTunnel(revision: revision, staleRetry: next)
+            self?.startTunnel(
+              revision: revision, staleRetry: next,
+              autoRetry: self?.startAutoRetries ?? 0
+            )
           }
         ) { [weak self] error in
           self?.failStart(revision: revision, error: error)
@@ -1638,8 +1727,33 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
     }
   }
 
+  private func scheduleStartAutoRetry() {
+    startIssued = false
+    startSawConnecting = false
+    clearStartGrace()
+    startRetrySerial += 1
+    let serial = startRetrySerial
+    let next = startAutoRetries + 1
+    logger.error(
+      "start dropped before connecting, auto-retry \(next)"
+    )
+    publish()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+      guard let self, serial == self.startRetrySerial, self.wanted,
+        !self.stopRequested, !self.onDemandSuspended,
+        self.manager?.connection.status == .disconnected
+          || self.manager?.connection.status == .invalid
+      else {
+        return
+      }
+      self.startTunnel(revision: self.owner, autoRetry: next)
+    }
+  }
+
   private func stopTunnel() {
     stopRequested = true
+    startRetrySerial += 1
+    startSawConnecting = false
     startPending = false
     startIssued = false
     startInFlight = false
@@ -1658,20 +1772,33 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
 
   /// A manual stop wins over on-demand: the connect rule would
   /// otherwise restart the tunnel the moment it drops, so the rules
-  /// are disarmed and saved before stopping. The next manual start
-  /// re-arms them in `ensureManager`.
+  /// are disarmed and saved before stopping. The configuration stays
+  /// enabled (selected), or the system Control Center switch would
+  /// target another VPN. The next manual start re-arms the rules in
+  /// `ensureManager`.
   private func disableOnDemandThenStop(staleRetry: Int = 0) {
     onDemandSuspended = true
     guard let manager else {
       return
     }
-    guard manager.isOnDemandEnabled || manager.onDemandRules != nil else {
+    let desired = desiredOnDemand ?? TunnelControl.desiredOnDemand
+    guard TunnelControl.hasConnectRule(manager)
+      || (desired?.hasRules == true
+        && desired?.domainRules.isEmpty == false
+        && !TunnelControl.hasEvaluateRule(manager))
+    else {
       manager.connection.stopVPNTunnel()
       return
     }
-    manager.isOnDemandEnabled = false
-    manager.onDemandRules = nil
-    manager.isEnabled = false
+    if let desired {
+      TunnelControl.applyOnDemand(to: manager, setting: desired)
+    } else {
+      let kept = (manager.onDemandRules ?? []).filter {
+        !($0 is NEOnDemandRuleConnect)
+      }
+      manager.onDemandRules = kept.isEmpty ? nil : kept
+      manager.isOnDemandEnabled = !kept.isEmpty
+    }
     manager.saveToPreferences { [weak self] error in
       DispatchQueue.main.async {
         guard let self else {
@@ -1689,7 +1816,7 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
             return
           }
           self.logger.error(
-            "disarming on-demand failed: \(error.localizedDescription, privacy: .public)"
+            "suspending on-demand failed: \(error.localizedDescription, privacy: .public)"
           )
           if self.stopRequested, let manager = self.manager,
             manager.isEnabled
@@ -1805,6 +1932,13 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
         publish()
         return
       }
+      if pendingStartFailure == nil, startAutoRetries < 2,
+        !onDemandSuspended
+      {
+        // No recorded error: retry, do not fail.
+        scheduleStartAutoRetry()
+        return
+      }
       let pending = pendingStartFailure
       clearStartGrace()
       failure = "service"
@@ -1906,7 +2040,8 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
           loadManager()
           return
         }
-        if manager.isOnDemandEnabled {
+        // Up while suspended: domain pull, unless a connect survived.
+        if TunnelControl.hasConnectRule(manager) {
           wanted = false
           paused = false
           settled = false
@@ -1938,6 +2073,8 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
       }
       startPending = false
       startIssued = false
+      startSawConnecting = false
+      startAutoRetries = 0
       stopRequested = false
       paused = false
       disconnectedFreshChecked = false
@@ -1965,6 +2102,7 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
       disconnectedFreshChecked = false
       settled = false
       if wanted, startPending {
+        startSawConnecting = true
         armStartGrace()
       }
     case .disconnecting:
@@ -2053,6 +2191,12 @@ final class ServiceChannel: NSObject, FlutterStreamHandler,
         startIssued = false
         clearStartGrace()
         publish()
+        return
+      }
+      if wanted, !stopRequested, !paused, !wasRunning, startIssued,
+        startSawConnecting, startAutoRetries < 2, !onDemandHasRules
+      {
+        scheduleStartAutoRetry()
         return
       }
       if wanted, !stopRequested, !paused, !wasRunning, startIssued,
